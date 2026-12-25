@@ -6,12 +6,18 @@ Tests are split into:
 - Entity tests (requires HA): HomeworksQEDCover behavior
 """
 
+from unittest.mock import (
+    AsyncMock,
+    MagicMock,
+)
+
 import pytest
-from copy import deepcopy
-from unittest.mock import AsyncMock, MagicMock, patch
 
-from pyhomeworks import MessageParser, DimmerLevelMessage, normalize_address
-
+from custom_components.homeworks_hwi.hwi_protocol import (
+    DimmerLevelMessage,
+    MessageParser,
+    normalize_address,
+)
 
 # =============================================================================
 # Protocol Tests — DL float parsing (no HA deps)
@@ -141,16 +147,14 @@ class TestQEDCoverCRUD:
         # Check duplicate detection logic
         existing_addr = normalize_address("[01:04:01:01]")
         is_dup = any(
-            normalize_address(c["addr"]) == existing_addr
-            for c in options["qed_covers"]
+            normalize_address(c["addr"]) == existing_addr for c in options["qed_covers"]
         )
         assert is_dup is True
 
         # Non-duplicate
         new_addr = normalize_address("[01:04:01:02]")
         is_dup = any(
-            normalize_address(c["addr"]) == new_addr
-            for c in options["qed_covers"]
+            normalize_address(c["addr"]) == new_addr for c in options["qed_covers"]
         )
         assert is_dup is False
 
@@ -166,7 +170,8 @@ class TestQEDCoverCRUD:
         # Remove index 1
         removed = {"1"}
         new_items = [
-            item for i, item in enumerate(options["qed_covers"])
+            item
+            for i, item in enumerate(options["qed_covers"])
             if str(i) not in removed
         ]
         options["qed_covers"] = new_items
@@ -205,7 +210,7 @@ class TestHomeworksQEDCover:
     These tests mock the coordinator to verify entity behavior in isolation.
     """
 
-    pytestmark = [pytest.mark.requires_ha]
+    pytestmark = pytest.mark.requires_ha
 
     @pytest.fixture
     def mock_coordinator(self):
@@ -243,11 +248,17 @@ class TestHomeworksQEDCover:
     def test_qed_cover_is_closed_when_zero(self, qed_cover, mock_coordinator):
         """Verify is_closed returns True when level < 1."""
         mock_coordinator.get_dimmer_level.return_value = 0
+        # Trigger coordinator update so entity receives initial state
+        qed_cover.async_write_ha_state = MagicMock()
+        qed_cover._handle_coordinator_update()
         assert qed_cover.is_closed is True
 
     def test_qed_cover_is_not_closed_when_nonzero(self, qed_cover, mock_coordinator):
         """Verify is_closed returns False when level >= 1."""
         mock_coordinator.get_dimmer_level.return_value = 1
+        # Trigger coordinator update so entity receives initial state
+        qed_cover.async_write_ha_state = MagicMock()
+        qed_cover._handle_coordinator_update()
         assert qed_cover.is_closed is False
 
     @pytest.mark.asyncio

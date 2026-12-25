@@ -8,12 +8,14 @@ HA 2026.1 compliant:
 from __future__ import annotations
 
 import csv
-from io import StringIO
+import functools
 import logging
+import zoneinfo
+from collections import Counter
+from io import StringIO
 from typing import Any, NamedTuple
 
 import voluptuous as vol
-
 from homeassistant.config_entries import (
     ConfigEntry,
     ConfigFlow,
@@ -27,31 +29,50 @@ from homeassistant.const import (
     CONF_USERNAME,
 )
 from homeassistant.core import callback
-from homeassistant.helpers import (
-    config_validation as cv,
-    entity_registry as er,
-    selector,
-)
+from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import selector
 from homeassistant.helpers.schema_config_entry_flow import (
     SchemaCommonFlowHandler,
     SchemaFlowError,
     SchemaFlowFormStep,
     SchemaFlowMenuStep,
     SchemaOptionsFlowHandler,
+    SchemaOptionsFlowHandlerWithReload,
 )
 from homeassistant.helpers.typing import VolDictType
+from homeassistant.util import dt as dt_util
 from homeassistant.util import slugify
 
+from .clock_sync import (
+    CLOCK_SYNC_OPTION_DEFAULTS,
+    find_next_transition,
+    resolve_timezone,
+)
 from .const import (
+    CCO_TYPE_CLIMATE,
+    CCO_TYPE_COVER,
+    CCO_TYPE_FAN,
+    CCO_TYPE_LIGHT,
+    CCO_TYPE_LOCK,
+    CCO_TYPE_SWITCH,
+    CLOCK_SYNC_FREQ_MONTHLY_FIRST,
+    CLOCK_SYNC_FREQ_WEEKLY,
+    CLOCK_SYNC_TZ_AUTO,
+    CLOCK_SYNC_WEEKDAYS,
     CONF_ADDR,
     CONF_AREA,
     CONF_BUTTON_NUMBER,
     CONF_BUTTONS,
     CONF_CCI_DEVICES,
     CONF_CCO_DEVICES,
-    CONF_CCOS,
+    CONF_CLOCK_SYNC_ENABLED,
+    CONF_CLOCK_SYNC_FREQUENCY,
+    CONF_CLOCK_SYNC_MANAGE_DST,
+    CONF_CLOCK_SYNC_TIME,
+    CONF_CLOCK_SYNC_TIMEZONE,
+    CONF_CLOCK_SYNC_WEEKDAY,
     CONF_CONTROLLER_ID,
-    CONF_COVERS,
     CONF_DEVICE_CLASS,
     CONF_DIMMERS,
     CONF_ENTITY_TYPE,
@@ -62,19 +83,12 @@ from .const import (
     CONF_KLS_POLL_INTERVAL,
     CONF_KLS_WINDOW_OFFSET,
     CONF_LED,
-    CONF_LOCKS,
     CONF_NUMBER,
     CONF_QED_COVERS,
     CONF_RATE,
     CONF_RELAY_NUMBER,
     CONF_RELEASE_DELAY,
     CONF_RPM_COVERS,
-    CCO_TYPE_CLIMATE,
-    CCO_TYPE_COVER,
-    CCO_TYPE_FAN,
-    CCO_TYPE_LIGHT,
-    CCO_TYPE_LOCK,
-    CCO_TYPE_SWITCH,
     DEFAULT_BUTTON_NAME,
     DEFAULT_CCI_NAME,
     DEFAULT_CCO_NAME,
@@ -86,8 +100,16 @@ from .const import (
     DEFAULT_QED_COVER_NAME,
     DEFAULT_RPM_COVER_NAME,
     DOMAIN,
+    MAX_CSV_ROWS,
+    MAX_CSV_SIZE,
 )
 from .models import CCOAddress, normalize_address
+from .xml_import import (
+    ParsedProject,
+    XMLImportError,
+    get_cco_address_parts,
+    parse_homeworks_xml,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -289,23 +311,50 @@ async def get_remove_cco_device_schema(handler: SchemaCommonFlowHandler) -> vol.
     )
 
 
+# Map CCO entity_type to (HA domain, unique_id type prefix)
+_CCO_TYPE_MAP: dict[str, tuple[str, str]] = {
+    CCO_TYPE_SWITCH: ("switch", "cco"),
+    CCO_TYPE_LIGHT: ("light", "ccolight"),
+    CCO_TYPE_COVER: ("cover", "cover"),
+    CCO_TYPE_LOCK: ("lock", "lock"),
+    CCO_TYPE_CLIMATE: ("climate", "climate"),
+    CCO_TYPE_FAN: ("fan", "fan"),
+}
+
+
+def _remove_cco_entity(
+    registry: er.EntityRegistry,
+    controller_id: str,
+    device: dict[str, Any],
+) -> None:
+    """Remove entity for a CCO device using exact unique_id matching."""
+    addr_parts = device[CONF_ADDR].strip("[]").split(":")
+    btn = device.get(CONF_BUTTON_NUMBER, device.get(CONF_RELAY_NUMBER, 1))
+    device_uid = (
+        f"cco_{int(addr_parts[0])}_{int(addr_parts[1])}_{int(addr_parts[2])}_{btn}"
+    )
+    entity_type = device.get(CONF_ENTITY_TYPE, CCO_TYPE_SWITCH)
+    ha_domain, uid_prefix = _CCO_TYPE_MAP.get(entity_type, ("switch", "cco"))
+    uid = f"homeworks.{controller_id}.{uid_prefix}.{device_uid}.v2"
+    entity_id = registry.async_get_entity_id(ha_domain, DOMAIN, uid)
+    if entity_id:
+        registry.async_remove(entity_id)
+
+
 async def validate_remove_cco_device(
     handler: SchemaCommonFlowHandler, user_input: dict[str, Any]
 ) -> dict[str, Any]:
     """Remove selected CCO devices."""
     removed = set(user_input[CONF_INDEX])
     registry = er.async_get(handler.parent_handler.hass)
+    controller_id = handler.options[CONF_CONTROLLER_ID]
 
     new_devices = []
     for i, device in enumerate(handler.options.get(CONF_CCO_DEVICES, [])):
         if str(i) not in removed:
             new_devices.append(device)
         else:
-            addr = device[CONF_ADDR]
-            for entity_id in list(registry.entities):
-                entity = registry.entities[entity_id]
-                if entity.platform == DOMAIN and addr in (entity.unique_id or ""):
-                    registry.async_remove(entity_id)
+            _remove_cco_entity(registry, controller_id, device)
 
     handler.options[CONF_CCO_DEVICES] = new_devices
     return {}
@@ -368,6 +417,15 @@ async def validate_light_edit(
 ) -> dict[str, Any]:
     """Update edited light."""
     idx = handler.flow_state["_idx"]
+
+    if CONF_ADDR in user_input:
+        user_input[CONF_ADDR] = _validate_address(user_input[CONF_ADDR])
+        for i, item in enumerate(handler.options.get(CONF_DIMMERS, [])):
+            if i == idx:
+                continue
+            if normalize_address(item[CONF_ADDR]) == user_input[CONF_ADDR]:
+                raise SchemaFlowError("duplicated_addr")
+
     handler.options[CONF_DIMMERS][idx].update(user_input)
     return {}
 
@@ -396,18 +454,17 @@ async def validate_remove_light(
     """Remove selected lights."""
     removed = set(user_input[CONF_INDEX])
     registry = er.async_get(handler.parent_handler.hass)
+    controller_id = handler.options[CONF_CONTROLLER_ID]
 
     new_items = []
     for i, item in enumerate(handler.options.get(CONF_DIMMERS, [])):
         if str(i) not in removed:
             new_items.append(item)
         else:
-            for entity_id in list(registry.entities):
-                entity = registry.entities[entity_id]
-                if entity.platform == DOMAIN and item[CONF_ADDR] in (
-                    entity.unique_id or ""
-                ):
-                    registry.async_remove(entity_id)
+            uid = f"homeworks.{controller_id}.light.{item[CONF_ADDR]}.v2"
+            entity_id = registry.async_get_entity_id("light", DOMAIN, uid)
+            if entity_id:
+                registry.async_remove(entity_id)
 
     handler.options[CONF_DIMMERS] = new_items
     return {}
@@ -470,6 +527,15 @@ async def validate_rpm_cover_edit(
 ) -> dict[str, Any]:
     """Update edited RPM cover."""
     idx = handler.flow_state["_rpm_idx"]
+
+    if CONF_ADDR in user_input:
+        user_input[CONF_ADDR] = _validate_address(user_input[CONF_ADDR])
+        for i, item in enumerate(handler.options.get(CONF_RPM_COVERS, [])):
+            if i == idx:
+                continue
+            if normalize_address(item[CONF_ADDR]) == user_input[CONF_ADDR]:
+                raise SchemaFlowError("duplicated_addr")
+
     handler.options[CONF_RPM_COVERS][idx].update(user_input)
     return {}
 
@@ -498,18 +564,17 @@ async def validate_remove_rpm_cover(
     """Remove selected RPM covers."""
     removed = set(user_input[CONF_INDEX])
     registry = er.async_get(handler.parent_handler.hass)
+    controller_id = handler.options[CONF_CONTROLLER_ID]
 
     new_items = []
     for i, item in enumerate(handler.options.get(CONF_RPM_COVERS, [])):
         if str(i) not in removed:
             new_items.append(item)
         else:
-            for entity_id in list(registry.entities):
-                entity = registry.entities[entity_id]
-                if entity.platform == DOMAIN and item[CONF_ADDR] in (
-                    entity.unique_id or ""
-                ):
-                    registry.async_remove(entity_id)
+            uid = f"homeworks.{controller_id}.rpm_cover.{item[CONF_ADDR]}.v2"
+            entity_id = registry.async_get_entity_id("cover", DOMAIN, uid)
+            if entity_id:
+                registry.async_remove(entity_id)
 
     handler.options[CONF_RPM_COVERS] = new_items
     return {}
@@ -570,6 +635,15 @@ async def validate_qed_cover_edit(
 ) -> dict[str, Any]:
     """Update edited QED cover."""
     idx = handler.flow_state["_qed_idx"]
+
+    if CONF_ADDR in user_input:
+        user_input[CONF_ADDR] = _validate_address(user_input[CONF_ADDR])
+        for i, item in enumerate(handler.options.get(CONF_QED_COVERS, [])):
+            if i == idx:
+                continue
+            if normalize_address(item[CONF_ADDR]) == user_input[CONF_ADDR]:
+                raise SchemaFlowError("duplicated_addr")
+
     handler.options[CONF_QED_COVERS][idx].update(user_input)
     return {}
 
@@ -597,20 +671,163 @@ async def validate_remove_qed_cover(
     """Remove selected QED covers."""
     removed = set(user_input[CONF_INDEX])
     ent_registry = er.async_get(handler.parent_handler.hass)
+    controller_id = handler.options[CONF_CONTROLLER_ID]
 
     new_items = []
     for i, item in enumerate(handler.options.get(CONF_QED_COVERS, [])):
         if str(i) not in removed:
             new_items.append(item)
         else:
-            for entity_id in list(ent_registry.entities):
-                entity = ent_registry.entities[entity_id]
-                if entity.platform == DOMAIN and item[CONF_ADDR] in (
-                    entity.unique_id or ""
-                ):
-                    ent_registry.async_remove(entity_id)
+            uid = f"homeworks.{controller_id}.qed_cover.{item[CONF_ADDR]}.v2"
+            entity_id = ent_registry.async_get_entity_id("cover", DOMAIN, uid)
+            if entity_id:
+                ent_registry.async_remove(entity_id)
 
     handler.options[CONF_QED_COVERS] = new_items
+    return {}
+
+
+# === CCI Device CRUD ===
+
+
+async def validate_add_cci_device(
+    handler: SchemaCommonFlowHandler, user_input: dict[str, Any]
+) -> dict[str, Any]:
+    """Validate CCI device input."""
+    user_input[CONF_ADDR] = _validate_address(user_input[CONF_ADDR])
+    input_number = int(user_input.get(CONF_INPUT_NUMBER, 1))
+
+    # Check for duplicates (same address + input number)
+    for device in handler.options.get(CONF_CCI_DEVICES, []):
+        if (
+            normalize_address(device[CONF_ADDR]) == user_input[CONF_ADDR]
+            and device.get(CONF_INPUT_NUMBER, 1) == input_number
+        ):
+            raise SchemaFlowError("duplicate_cci")
+
+    user_input[CONF_INPUT_NUMBER] = input_number
+    items = handler.options.setdefault(CONF_CCI_DEVICES, [])
+    items.append(user_input)
+    return {}
+
+
+async def get_select_cci_device_schema(handler: SchemaCommonFlowHandler) -> vol.Schema:
+    """Return schema for selecting a CCI device."""
+    devices = handler.options.get(CONF_CCI_DEVICES, [])
+    if not devices:
+        raise SchemaFlowError("no_devices")
+
+    return vol.Schema(
+        {
+            vol.Required(CONF_INDEX): vol.In(
+                {
+                    str(
+                        i
+                    ): f"{d.get(CONF_NAME, 'Input')} ({d[CONF_ADDR]}:{d.get(CONF_INPUT_NUMBER, 1)})"
+                    for i, d in enumerate(devices)
+                }
+            )
+        }
+    )
+
+
+async def validate_select_cci_device(
+    handler: SchemaCommonFlowHandler, user_input: dict[str, Any]
+) -> dict[str, Any]:
+    """Store CCI device index."""
+    handler.flow_state["_cci_idx"] = int(user_input[CONF_INDEX])
+    return {}
+
+
+async def get_edit_cci_device_suggested_values(
+    handler: SchemaCommonFlowHandler,
+) -> dict[str, Any]:
+    """Return suggested values for CCI device editing."""
+    idx = handler.flow_state["_cci_idx"]
+    device = handler.options[CONF_CCI_DEVICES][idx]
+    values = {
+        CONF_NAME: device.get(CONF_NAME, ""),
+        CONF_ADDR: device.get(CONF_ADDR, ""),
+        CONF_INPUT_NUMBER: device.get(CONF_INPUT_NUMBER, 1),
+    }
+    if device.get(CONF_DEVICE_CLASS):
+        values[CONF_DEVICE_CLASS] = device[CONF_DEVICE_CLASS]
+    if device.get(CONF_AREA):
+        values[CONF_AREA] = device[CONF_AREA]
+    return values
+
+
+async def validate_cci_device_edit(
+    handler: SchemaCommonFlowHandler, user_input: dict[str, Any]
+) -> dict[str, Any]:
+    """Update edited CCI device."""
+    idx = handler.flow_state["_cci_idx"]
+    current = handler.options[CONF_CCI_DEVICES][idx]
+
+    addr = user_input.get(CONF_ADDR, current[CONF_ADDR])
+    if CONF_ADDR in user_input:
+        addr = _validate_address(addr)
+        user_input[CONF_ADDR] = addr
+
+    input_number = int(
+        user_input.get(CONF_INPUT_NUMBER, current.get(CONF_INPUT_NUMBER, 1))
+    )
+
+    # Always check for duplicates regardless of which fields changed
+    for i, device in enumerate(handler.options.get(CONF_CCI_DEVICES, [])):
+        if i == idx:
+            continue
+        if (
+            normalize_address(device[CONF_ADDR]) == normalize_address(addr)
+            and device.get(CONF_INPUT_NUMBER, 1) == input_number
+        ):
+            raise SchemaFlowError("duplicate_cci")
+
+    handler.options[CONF_CCI_DEVICES][idx].update(user_input)
+    return {}
+
+
+async def get_remove_cci_device_schema(handler: SchemaCommonFlowHandler) -> vol.Schema:
+    """Return schema for CCI device removal."""
+    devices = handler.options.get(CONF_CCI_DEVICES, [])
+    if not devices:
+        raise SchemaFlowError("no_devices")
+
+    return vol.Schema(
+        {
+            vol.Required(CONF_INDEX): cv.multi_select(
+                {
+                    str(
+                        i
+                    ): f"{d.get(CONF_NAME, 'Input')} ({d[CONF_ADDR]}:{d.get(CONF_INPUT_NUMBER, 1)})"
+                    for i, d in enumerate(devices)
+                }
+            )
+        }
+    )
+
+
+async def validate_remove_cci_device(
+    handler: SchemaCommonFlowHandler, user_input: dict[str, Any]
+) -> dict[str, Any]:
+    """Remove selected CCI devices."""
+    removed = set(user_input[CONF_INDEX])
+    registry = er.async_get(handler.parent_handler.hass)
+    controller_id = handler.options[CONF_CONTROLLER_ID]
+
+    new_devices = []
+    for i, device in enumerate(handler.options.get(CONF_CCI_DEVICES, [])):
+        if str(i) not in removed:
+            new_devices.append(device)
+        else:
+            addr_clean = device[CONF_ADDR].replace(":", "_").strip("[]")
+            input_num = device.get(CONF_INPUT_NUMBER, 1)
+            uid = f"homeworks.{controller_id}.cci.{addr_clean}_{input_num}.v2"
+            entity_id = registry.async_get_entity_id("binary_sensor", DOMAIN, uid)
+            if entity_id:
+                registry.async_remove(entity_id)
+
+    handler.options[CONF_CCI_DEVICES] = new_devices
     return {}
 
 
@@ -676,24 +893,50 @@ async def get_remove_keypad_schema(handler: SchemaCommonFlowHandler) -> vol.Sche
     )
 
 
+def _remove_keypad_button_entities(
+    registry: er.EntityRegistry,
+    controller_id: str,
+    addr: str,
+    button: dict[str, Any],
+) -> None:
+    """Remove every entity belonging to one keypad button.
+
+    A single configured button owns a button entity (press simulation), an
+    event entity (activations reported by the processor) and, when the button
+    has an LED, a binary sensor.
+    """
+    btn_num = button[CONF_NUMBER]
+    unique_ids = [
+        ("button", f"homeworks.{controller_id}.button.{addr}.{btn_num}.v2"),
+        ("event", f"homeworks.{controller_id}.event.{addr}.{btn_num}.v2"),
+    ]
+    if button.get(CONF_LED, False):
+        unique_ids.append(
+            ("binary_sensor", f"homeworks.{controller_id}.led.{addr}.{btn_num}.v2")
+        )
+
+    for platform, unique_id in unique_ids:
+        eid = registry.async_get_entity_id(platform, DOMAIN, unique_id)
+        if eid:
+            registry.async_remove(eid)
+
+
 async def validate_remove_keypad(
     handler: SchemaCommonFlowHandler, user_input: dict[str, Any]
 ) -> dict[str, Any]:
     """Remove selected keypads."""
     removed = set(user_input[CONF_INDEX])
     registry = er.async_get(handler.parent_handler.hass)
+    controller_id = handler.options[CONF_CONTROLLER_ID]
 
     new_items = []
     for i, item in enumerate(handler.options.get(CONF_KEYPADS, [])):
         if str(i) not in removed:
             new_items.append(item)
         else:
-            for entity_id in list(registry.entities):
-                entity = registry.entities[entity_id]
-                if entity.platform == DOMAIN and item[CONF_ADDR] in (
-                    entity.unique_id or ""
-                ):
-                    registry.async_remove(entity_id)
+            addr = item[CONF_ADDR]
+            for button in item.get(CONF_BUTTONS, []):
+                _remove_keypad_button_entities(registry, controller_id, addr, button)
 
     handler.options[CONF_KEYPADS] = new_items
     return {}
@@ -793,13 +1036,19 @@ async def validate_remove_button(
     """Remove selected buttons."""
     removed = set(user_input[CONF_INDEX])
     keypad_idx = handler.flow_state["_idx"]
+    keypad = handler.options[CONF_KEYPADS][keypad_idx]
+    addr = keypad[CONF_ADDR]
+    registry = er.async_get(handler.parent_handler.hass)
+    controller_id = handler.options[CONF_CONTROLLER_ID]
 
     new_buttons = []
-    for i, button in enumerate(handler.options[CONF_KEYPADS][keypad_idx][CONF_BUTTONS]):
+    for i, button in enumerate(keypad[CONF_BUTTONS]):
         if str(i) not in removed:
             new_buttons.append(button)
+        else:
+            _remove_keypad_button_entities(registry, controller_id, addr, button)
 
-    handler.options[CONF_KEYPADS][keypad_idx][CONF_BUTTONS] = new_buttons
+    keypad[CONF_BUTTONS] = new_buttons
     return {}
 
 
@@ -829,6 +1078,98 @@ async def validate_controller_settings(
     return {}
 
 
+# === Time Synchronization ===
+
+
+@functools.cache
+def _available_timezones() -> list[str]:
+    """Return the sorted IANA zone names. Reads tzdata, so run in the executor."""
+    return sorted(zoneinfo.available_timezones())
+
+
+async def get_time_sync_schema(handler: SchemaCommonFlowHandler) -> vol.Schema:
+    """Build the time synchronization schema."""
+    hass = handler.parent_handler.hass
+    zones = await hass.async_add_executor_job(_available_timezones)
+    timezone_options = [
+        selector.SelectOptionDict(
+            value=CLOCK_SYNC_TZ_AUTO, label=f"Auto ({hass.config.time_zone})"
+        ),
+        *(selector.SelectOptionDict(value=zone, label=zone) for zone in zones),
+    ]
+    return vol.Schema(
+        {
+            vol.Required(CONF_CLOCK_SYNC_TIMEZONE): selector.SelectSelector(
+                selector.SelectSelectorConfig(
+                    options=timezone_options,
+                    mode=selector.SelectSelectorMode.DROPDOWN,
+                )
+            ),
+            vol.Required(CONF_CLOCK_SYNC_ENABLED): selector.BooleanSelector(),
+            vol.Required(CONF_CLOCK_SYNC_FREQUENCY): selector.SelectSelector(
+                selector.SelectSelectorConfig(
+                    options=[CLOCK_SYNC_FREQ_WEEKLY, CLOCK_SYNC_FREQ_MONTHLY_FIRST],
+                    mode=selector.SelectSelectorMode.LIST,
+                    translation_key=CONF_CLOCK_SYNC_FREQUENCY,
+                )
+            ),
+            vol.Required(CONF_CLOCK_SYNC_WEEKDAY): selector.SelectSelector(
+                selector.SelectSelectorConfig(
+                    options=list(CLOCK_SYNC_WEEKDAYS),
+                    mode=selector.SelectSelectorMode.DROPDOWN,
+                    translation_key=CONF_CLOCK_SYNC_WEEKDAY,
+                )
+            ),
+            vol.Required(CONF_CLOCK_SYNC_TIME): selector.TimeSelector(),
+            vol.Required(CONF_CLOCK_SYNC_MANAGE_DST): selector.BooleanSelector(),
+        }
+    )
+
+
+async def get_time_sync_suggested_values(
+    handler: SchemaCommonFlowHandler,
+) -> dict[str, Any]:
+    """Return the current time synchronization settings."""
+    return {
+        key: handler.options.get(key, default)
+        for key, default in CLOCK_SYNC_OPTION_DEFAULTS.items()
+    }
+
+
+async def validate_time_sync(
+    handler: SchemaCommonFlowHandler, user_input: dict[str, Any]
+) -> dict[str, Any]:
+    """Update the time synchronization settings."""
+    if user_input[CONF_CLOCK_SYNC_MANAGE_DST]:
+        tz = resolve_timezone(
+            user_input[CONF_CLOCK_SYNC_TIMEZONE],
+            handler.parent_handler.hass.config.time_zone,
+        )
+        if find_next_transition(tz, dt_util.utcnow()) is None:
+            raise SchemaFlowError("zone_has_no_dst")
+    for key in CLOCK_SYNC_OPTION_DEFAULTS:
+        handler.options[key] = user_input[key]
+    return {}
+
+
+async def get_time_sync_description_placeholders(
+    handler: SchemaCommonFlowHandler,
+) -> dict[str, str]:
+    """Return the last sync time and offset for the step description."""
+    last_sync = "unknown"
+    last_offset = "unknown"
+    runtime_data = getattr(handler.parent_handler.config_entry, "runtime_data", None)
+    if runtime_data is not None:
+        manager = runtime_data.clock_sync
+        if manager.synced_at is not None:
+            last_sync = dt_util.as_local(manager.synced_at).isoformat(
+                sep=" ", timespec="seconds"
+            )
+        if manager.last_offset is not None:
+            last_offset = f"{round(manager.last_offset):+d} s"
+    return {"last_sync": last_sync, "last_offset": last_offset}
+
+
 # === CSV Import ===
 
 
@@ -849,8 +1190,12 @@ async def async_parse_csv(
 ) -> dict[str, Any]:
     """Parse CSV content."""
     content = user_input["csv_file"]
+
+    if len(content) > MAX_CSV_SIZE:
+        raise SchemaFlowError("csv_too_large")
+
     # Remove BOM (Byte Order Mark) if present - Excel often adds this
-    if content.startswith('\ufeff'):
+    if content.startswith("\ufeff"):
         content = content[1:]
         _LOGGER.debug("Removed BOM from CSV content")
     f = StringIO(content)
@@ -860,8 +1205,13 @@ async def async_parse_csv(
     _LOGGER.debug("CSV field names: %s", reader.fieldnames)
 
     devices = []
+    row_count = 0
+    skipped_rows: list[str] = []
     try:
         for row in reader:
+            row_count += 1
+            if row_count > MAX_CSV_ROWS:
+                raise SchemaFlowError("csv_too_many_rows")
             device_type = row.get("device_type", "").strip().upper()
             # Get optional entity type for CCO devices (switch/light/cover/lock/climate)
             cco_type = row.get("type", "").strip().lower() or None
@@ -882,17 +1232,47 @@ async def async_parse_csv(
                 dict(row),
             )
 
+            # Validate address format before processing
+            raw_addr = row.get("address", "").strip()
+            if not raw_addr:
+                _LOGGER.warning("Skipping CSV row %d: missing address", row_count)
+                continue
+            try:
+                validated_addr = _validate_address(raw_addr)
+            except SchemaFlowError:
+                _LOGGER.warning(
+                    "Skipping CSV row %d: invalid address '%s'",
+                    row_count,
+                    raw_addr,
+                )
+                continue
+
             if device_type in ("CCO", "SWITCH"):
-                button = int(row.get("relay", row.get("button", 1)))
+                try:
+                    button = int(row.get("relay", row.get("button", 1)))
+                except (ValueError, TypeError):
+                    skipped_rows.append(
+                        f"row {row_count}: non-numeric relay/button value"
+                    )
+                    continue
                 # Map type column to entity type, default to switch
-                entity_type = cco_type if cco_type in (
-                    CCO_TYPE_SWITCH, CCO_TYPE_LIGHT, CCO_TYPE_COVER,
-                    CCO_TYPE_LOCK, CCO_TYPE_CLIMATE, CCO_TYPE_FAN
-                ) else CCO_TYPE_SWITCH
+                entity_type = (
+                    cco_type
+                    if cco_type
+                    in (
+                        CCO_TYPE_SWITCH,
+                        CCO_TYPE_LIGHT,
+                        CCO_TYPE_COVER,
+                        CCO_TYPE_LOCK,
+                        CCO_TYPE_CLIMATE,
+                        CCO_TYPE_FAN,
+                    )
+                    else CCO_TYPE_SWITCH
+                )
                 devices.append(
                     DeviceImport(
                         "CCO",
-                        normalize_address(row["address"].strip()),
+                        validated_addr,
                         button,
                         row.get("name", "").strip(),
                         entity_type,
@@ -903,7 +1283,7 @@ async def async_parse_csv(
                 devices.append(
                     DeviceImport(
                         "DIMMER",
-                        normalize_address(row["address"].strip()),
+                        validated_addr,
                         None,
                         row.get("name", "").strip(),
                         None,
@@ -911,11 +1291,17 @@ async def async_parse_csv(
                     )
                 )
             elif device_type == "COVER":
-                button = int(row.get("relay", row.get("button", 1)))
+                try:
+                    button = int(row.get("relay", row.get("button", 1)))
+                except (ValueError, TypeError):
+                    skipped_rows.append(
+                        f"row {row_count}: non-numeric relay/button value"
+                    )
+                    continue
                 devices.append(
                     DeviceImport(
                         "CCO",
-                        normalize_address(row["address"].strip()),
+                        validated_addr,
                         button,
                         row.get("name", "").strip(),
                         CCO_TYPE_COVER,
@@ -923,11 +1309,17 @@ async def async_parse_csv(
                     )
                 )
             elif device_type == "LOCK":
-                button = int(row.get("relay", row.get("button", 1)))
+                try:
+                    button = int(row.get("relay", row.get("button", 1)))
+                except (ValueError, TypeError):
+                    skipped_rows.append(
+                        f"row {row_count}: non-numeric relay/button value"
+                    )
+                    continue
                 devices.append(
                     DeviceImport(
                         "CCO",
-                        normalize_address(row["address"].strip()),
+                        validated_addr,
                         button,
                         row.get("name", "").strip(),
                         CCO_TYPE_LOCK,
@@ -935,11 +1327,17 @@ async def async_parse_csv(
                     )
                 )
             elif device_type == "CLIMATE":
-                button = int(row.get("relay", row.get("button", 1)))
+                try:
+                    button = int(row.get("relay", row.get("button", 1)))
+                except (ValueError, TypeError):
+                    skipped_rows.append(
+                        f"row {row_count}: non-numeric relay/button value"
+                    )
+                    continue
                 devices.append(
                     DeviceImport(
                         "CCO",
-                        normalize_address(row["address"].strip()),
+                        validated_addr,
                         button,
                         row.get("name", "").strip(),
                         CCO_TYPE_CLIMATE,
@@ -947,11 +1345,17 @@ async def async_parse_csv(
                     )
                 )
             elif device_type == "FAN":
-                button = int(row.get("relay", row.get("button", 1)))
+                try:
+                    button = int(row.get("relay", row.get("button", 1)))
+                except (ValueError, TypeError):
+                    skipped_rows.append(
+                        f"row {row_count}: non-numeric relay/button value"
+                    )
+                    continue
                 devices.append(
                     DeviceImport(
                         "CCO",
-                        normalize_address(row["address"].strip()),
+                        validated_addr,
                         button,
                         row.get("name", "").strip(),
                         CCO_TYPE_FAN,
@@ -960,12 +1364,23 @@ async def async_parse_csv(
                 )
             elif device_type == "CCI":
                 # CCI (Contact Closure Input) - binary sensors
-                input_num = int(row.get("input", row.get("relay", row.get("button", 1))))
-                device_class = row.get("device_class", row.get("class", "")).strip().lower() or None
+                try:
+                    input_num = int(
+                        row.get("input", row.get("relay", row.get("button", 1)))
+                    )
+                except (ValueError, TypeError):
+                    skipped_rows.append(
+                        f"row {row_count}: non-numeric input/relay/button value"
+                    )
+                    continue
+                device_class = (
+                    row.get("device_class", row.get("class", "")).strip().lower()
+                    or None
+                )
                 devices.append(
                     DeviceImport(
                         "CCI",
-                        normalize_address(row["address"].strip()),
+                        validated_addr,
                         input_num,
                         row.get("name", "").strip(),
                         None,  # entity_type not used for CCI
@@ -978,7 +1393,7 @@ async def async_parse_csv(
                 devices.append(
                     DeviceImport(
                         "MOTOR_COVER",
-                        normalize_address(row["address"].strip()),
+                        validated_addr,
                         None,  # No button for motor covers
                         row.get("name", "").strip(),
                         None,  # entity_type not used for motor covers
@@ -990,16 +1405,23 @@ async def async_parse_csv(
                 devices.append(
                     DeviceImport(
                         "QED_COVER",
-                        normalize_address(row["address"].strip()),
+                        validated_addr,
                         None,  # No button for QED shades
                         row.get("name", "").strip(),
                         None,  # entity_type not used for QED covers
                         area,
                     )
                 )
+    except SchemaFlowError:
+        raise
     except Exception as err:
-        _LOGGER.exception("Error processing CSV")
+        _LOGGER.exception("Error processing CSV at row %d", row_count)
         raise SchemaFlowError("invalid_csv") from err
+
+    if skipped_rows:
+        _LOGGER.warning(
+            "CSV import skipped %d rows: %s", len(skipped_rows), "; ".join(skipped_rows)
+        )
 
     if not devices:
         raise SchemaFlowError("no_devices_in_csv")
@@ -1008,12 +1430,16 @@ async def async_parse_csv(
     return {}
 
 
-def _is_duplicate_cco(handler: SchemaCommonFlowHandler, address: str, button: int) -> bool:
+def _is_duplicate_cco(
+    handler: SchemaCommonFlowHandler, address: str, button: int
+) -> bool:
     """Check if a CCO device already exists."""
     return _find_existing_cco(handler, address, button) is not None
 
 
-def _find_existing_cco(handler: SchemaCommonFlowHandler, address: str, button: int) -> int | None:
+def _find_existing_cco(
+    handler: SchemaCommonFlowHandler, address: str, button: int
+) -> int | None:
     """Find existing CCO device index, or None if not found."""
     try:
         new_addr = _validate_cco_address(address, button)
@@ -1024,31 +1450,49 @@ def _find_existing_cco(handler: SchemaCommonFlowHandler, address: str, button: i
             )
             if existing_addr.unique_key == new_addr.unique_key:
                 return i
-    except Exception:
+    except Exception:  # noqa: BLE001, S110 - a bad stored entry means no match
         pass
     return None
 
 
-def _is_duplicate_dimmer(handler: SchemaCommonFlowHandler, address: str) -> bool:
-    """Check if a dimmer already exists."""
-    return _find_existing_dimmer(handler, address) is not None
-
-
-def _find_existing_dimmer(handler: SchemaCommonFlowHandler, address: str) -> int | None:
-    """Find existing dimmer index, or None if not found."""
+def _find_existing_by_address(
+    handler: SchemaCommonFlowHandler, config_key: str, address: str
+) -> int | None:
+    """Find existing device index by normalized address, or None if not found."""
     normalized = normalize_address(address)
-    for i, dimmer in enumerate(handler.options.get(CONF_DIMMERS, [])):
-        if normalize_address(dimmer[CONF_ADDR]) == normalized:
+    for i, item in enumerate(handler.options.get(config_key, [])):
+        if normalize_address(item[CONF_ADDR]) == normalized:
             return i
     return None
 
 
-def _is_duplicate_cci(handler: SchemaCommonFlowHandler, address: str, input_number: int) -> bool:
+def _is_duplicate_by_address(
+    handler: SchemaCommonFlowHandler, config_key: str, address: str
+) -> bool:
+    """Check if a device with this address already exists."""
+    return _find_existing_by_address(handler, config_key, address) is not None
+
+
+def _is_duplicate_dimmer(handler: SchemaCommonFlowHandler, address: str) -> bool:
+    """Check if a dimmer already exists."""
+    return _is_duplicate_by_address(handler, CONF_DIMMERS, address)
+
+
+def _find_existing_dimmer(handler: SchemaCommonFlowHandler, address: str) -> int | None:
+    """Find existing dimmer index, or None if not found."""
+    return _find_existing_by_address(handler, CONF_DIMMERS, address)
+
+
+def _is_duplicate_cci(
+    handler: SchemaCommonFlowHandler, address: str, input_number: int
+) -> bool:
     """Check if a CCI device already exists."""
     return _find_existing_cci(handler, address, input_number) is not None
 
 
-def _find_existing_cci(handler: SchemaCommonFlowHandler, address: str, input_number: int) -> int | None:
+def _find_existing_cci(
+    handler: SchemaCommonFlowHandler, address: str, input_number: int
+) -> int | None:
     """Find existing CCI device index, or None if not found."""
     normalized = normalize_address(address)
     for i, device in enumerate(handler.options.get(CONF_CCI_DEVICES, [])):
@@ -1062,30 +1506,26 @@ def _find_existing_cci(handler: SchemaCommonFlowHandler, address: str, input_num
 
 def _is_duplicate_rpm_cover(handler: SchemaCommonFlowHandler, address: str) -> bool:
     """Check if an RPM cover already exists."""
-    return _find_existing_rpm_cover(handler, address) is not None
+    return _is_duplicate_by_address(handler, CONF_RPM_COVERS, address)
 
 
-def _find_existing_rpm_cover(handler: SchemaCommonFlowHandler, address: str) -> int | None:
+def _find_existing_rpm_cover(
+    handler: SchemaCommonFlowHandler, address: str
+) -> int | None:
     """Find existing RPM cover index, or None if not found."""
-    normalized = normalize_address(address)
-    for i, cover in enumerate(handler.options.get(CONF_RPM_COVERS, [])):
-        if normalize_address(cover[CONF_ADDR]) == normalized:
-            return i
-    return None
+    return _find_existing_by_address(handler, CONF_RPM_COVERS, address)
 
 
 def _is_duplicate_qed_cover(handler: SchemaCommonFlowHandler, address: str) -> bool:
     """Check if a QED cover already exists."""
-    return _find_existing_qed_cover(handler, address) is not None
+    return _is_duplicate_by_address(handler, CONF_QED_COVERS, address)
 
 
-def _find_existing_qed_cover(handler: SchemaCommonFlowHandler, address: str) -> int | None:
+def _find_existing_qed_cover(
+    handler: SchemaCommonFlowHandler, address: str
+) -> int | None:
     """Find existing QED cover index, or None if not found."""
-    normalized = normalize_address(address)
-    for i, cover in enumerate(handler.options.get(CONF_QED_COVERS, [])):
-        if normalize_address(cover[CONF_ADDR]) == normalized:
-            return i
-    return None
+    return _find_existing_by_address(handler, CONF_QED_COVERS, address)
 
 
 async def get_confirm_import_schema(handler: SchemaCommonFlowHandler) -> vol.Schema:
@@ -1140,11 +1580,7 @@ async def get_confirm_import_schema(handler: SchemaCommonFlowHandler) -> vol.Sch
             selections[str(idx)] = label
 
     return vol.Schema(
-        {
-            vol.Optional("devices", default=default_selected): cv.multi_select(
-                selections
-            )
-        }
+        {vol.Optional("devices", default=default_selected): cv.multi_select(selections)}
     )
 
 
@@ -1154,17 +1590,7 @@ async def validate_confirm_import(
     """Process selected devices, skipping duplicates."""
     devices = handler.flow_state.get("import_devices", [])
 
-    # Debug: dump parsed devices to verify areas were parsed from CSV
-    _LOGGER.info("=== PARSED DEVICES FROM CSV ===")
-    for i, dev in enumerate(devices):
-        _LOGGER.info(
-            "Parsed[%d]: type=%s, name=%s, entity_type=%s, area=%s",
-            i,
-            dev.device_type,
-            dev.name,
-            dev.entity_type,
-            dev.area if dev.area else "*** NO AREA ***",
-        )
+    _LOGGER.debug("Processing %d parsed devices from CSV", len(devices))
     selected = user_input.get("devices", [])
     skipped = 0
 
@@ -1195,11 +1621,15 @@ async def validate_confirm_import(
             items.append(dimmer_config)
         elif device.device_type == "CCI":
             # Check if duplicate - if so, update the area instead of skipping
-            existing_idx = _find_existing_cci(handler, device.address, device.button or 1)
+            existing_idx = _find_existing_cci(
+                handler, device.address, device.button or 1
+            )
             if existing_idx is not None:
                 # Update existing CCI with new area if provided
                 if device.area:
-                    handler.options[CONF_CCI_DEVICES][existing_idx][CONF_AREA] = device.area
+                    handler.options[CONF_CCI_DEVICES][existing_idx][CONF_AREA] = (
+                        device.area
+                    )
                     _LOGGER.debug(
                         "Updated existing CCI device %s with area=%s",
                         device.name,
@@ -1229,7 +1659,9 @@ async def validate_confirm_import(
             if existing_idx is not None:
                 # Update existing motor cover with new area if provided
                 if device.area:
-                    handler.options[CONF_RPM_COVERS][existing_idx][CONF_AREA] = device.area
+                    handler.options[CONF_RPM_COVERS][existing_idx][CONF_AREA] = (
+                        device.area
+                    )
                     _LOGGER.debug(
                         "Updated existing motor cover %s with area=%s",
                         device.name,
@@ -1254,7 +1686,9 @@ async def validate_confirm_import(
             existing_idx = _find_existing_qed_cover(handler, device.address)
             if existing_idx is not None:
                 if device.area:
-                    handler.options[CONF_QED_COVERS][existing_idx][CONF_AREA] = device.area
+                    handler.options[CONF_QED_COVERS][existing_idx][CONF_AREA] = (
+                        device.area
+                    )
                     _LOGGER.debug(
                         "Updated existing QED cover %s with area=%s",
                         device.name,
@@ -1277,11 +1711,15 @@ async def validate_confirm_import(
         else:
             # CCO device
             # Check if duplicate - if so, update the area instead of skipping
-            existing_idx = _find_existing_cco(handler, device.address, device.button or 1)
+            existing_idx = _find_existing_cco(
+                handler, device.address, device.button or 1
+            )
             if existing_idx is not None:
                 # Update existing device with new area if provided
                 if device.area:
-                    handler.options[CONF_CCO_DEVICES][existing_idx][CONF_AREA] = device.area
+                    handler.options[CONF_CCO_DEVICES][existing_idx][CONF_AREA] = (
+                        device.area
+                    )
                     _LOGGER.debug(
                         "Updated existing CCO device %s with area=%s",
                         device.name,
@@ -1309,40 +1747,566 @@ async def validate_confirm_import(
             }
             if device.area:
                 cco_config[CONF_AREA] = device.area
-                _LOGGER.debug("Added area '%s' to CCO device %s", device.area, device.name)
+                _LOGGER.debug(
+                    "Added area '%s' to CCO device %s", device.area, device.name
+                )
             else:
                 _LOGGER.warning("No area found for CCO device %s", device.name)
             items.append(cco_config)
 
-    # Debug: dump final CCO config to verify areas are stored
-    _LOGGER.info(
-        "=== FINAL CCO CONFIG DUMP ===\nTotal CCO devices: %d",
+    _LOGGER.debug(
+        "CSV import complete: %d CCO devices total",
         len(handler.options.get(CONF_CCO_DEVICES, [])),
     )
-    for i, cfg in enumerate(handler.options.get(CONF_CCO_DEVICES, [])):
-        _LOGGER.info(
-            "CCO[%d]: name=%s, type=%s, area=%s",
-            i,
-            cfg.get(CONF_NAME),
-            cfg.get(CONF_ENTITY_TYPE),
-            cfg.get(CONF_AREA, "*** NO AREA ***"),
-        )
 
     return {}
 
 
-# === Review Configuration ===
+# === XML Import ===
 
 
-async def get_review_config_schema(handler: SchemaCommonFlowHandler) -> vol.Schema:
-    """Return empty schema for review."""
+def _is_duplicate_keypad(handler: SchemaCommonFlowHandler, address: str) -> bool:
+    """Check if a keypad already exists."""
+    return _is_duplicate_by_address(handler, CONF_KEYPADS, address)
+
+
+async def async_parse_xml(
+    handler: SchemaCommonFlowHandler, user_input: dict[str, Any]
+) -> dict[str, Any]:
+    """Parse XML content and store parsed project in flow_state."""
+    content = user_input["xml_file"]
+
+    try:
+        parsed = parse_homeworks_xml(content)
+    except XMLImportError as err:
+        raise SchemaFlowError(err.error_key) from err
+
+    handler.flow_state["xml_parsed"] = parsed
+    return {}
+
+
+async def get_xml_area_mapping_schema(
+    handler: SchemaCommonFlowHandler,
+) -> vol.Schema:
+    """Build dynamic schema for mapping XML rooms to HA areas.
+
+    Each room with importable devices gets a SelectSelector dropdown.
+    The schema key IS the room name (shown as the field label by HA).
+    Options: existing HA areas + "Create: {RoomName}" + custom text input.
+    """
+    hass = handler.parent_handler.hass
+    from homeassistant.helpers import area_registry as ar
+
+    area_registry = ar.async_get(hass)
+    existing_areas = sorted(
+        [
+            selector.SelectOptionDict(value=a.name, label=a.name)
+            for a in area_registry.areas.values()
+        ],
+        key=lambda x: x["label"],
+    )
+
+    parsed: ParsedProject = handler.flow_state["xml_parsed"]
+    schema_dict: VolDictType = {}
+    # Map pretty key → internal key for downstream lookups
+    key_map: dict[str, str] = {}
+    used_keys: set[str] = set()
+
+    for lutron_area in parsed.areas:
+        for room in lutron_area.rooms:
+            if room.importable_device_count == 0:
+                continue
+            internal_key = f"room_{lutron_area.area_id}_{room.room_id}"
+            room_title = room.name.title()
+
+            # Build unique display key (used as field label by HA frontend)
+            display_key = room_title
+            if display_key in used_keys:
+                display_key = f"{lutron_area.name.title()} / {room_title}"
+            used_keys.add(display_key)
+            key_map[display_key] = internal_key
+
+            create_option = selector.SelectOptionDict(
+                value=f"__create__{room_title}",
+                label=f"\u2795 Create new: {room_title}",
+            )
+            options = [create_option] + existing_areas
+
+            # Auto-match: check if an existing HA area matches room name
+            default = create_option["value"]
+            room_name_lower = room_title.lower().replace("_", " ")
+            for area_opt in existing_areas:
+                if area_opt["label"].lower().replace("_", " ") == room_name_lower:
+                    default = area_opt["value"]
+                    break
+
+            schema_dict[vol.Required(display_key, default=default)] = (
+                selector.SelectSelector(
+                    selector.SelectSelectorConfig(
+                        options=options,
+                        mode=selector.SelectSelectorMode.DROPDOWN,
+                        custom_value=True,
+                    )
+                )
+            )
+
+    if not schema_dict:
+        raise SchemaFlowError("no_devices_in_xml")
+
+    handler.flow_state["_xml_key_map"] = key_map
+    return vol.Schema(schema_dict)
+
+
+async def validate_xml_area_mapping(
+    handler: SchemaCommonFlowHandler, user_input: dict[str, Any]
+) -> dict[str, Any]:
+    """Store room-to-area mapping in flow_state.
+
+    Converts display keys back to internal keys for downstream use.
+    """
+    key_map = handler.flow_state.get("_xml_key_map", {})
+    internal_mapping: dict[str, str] = {}
+    for display_key, value in user_input.items():
+        internal_key = key_map.get(display_key, display_key)
+        internal_mapping[internal_key] = value
+    handler.flow_state["xml_area_mapping"] = internal_mapping
+    return {}
+
+
+async def get_xml_device_selection_schema(
+    handler: SchemaCommonFlowHandler,
+) -> vol.Schema:
+    """Build device selection schema from parsed XML + area mappings.
+
+    Shows all discovered devices grouped by type with multi-select checkboxes.
+    Marks duplicates as [ALREADY EXISTS].
+    """
+    parsed: ParsedProject = handler.flow_state["xml_parsed"]
+    area_mapping: dict[str, str] = handler.flow_state["xml_area_mapping"]
+
+    selections: dict[str, str] = {}
+    default_selected: list[str] = []
+    device_list: list[dict[str, Any]] = []
+
+    for lutron_area in parsed.areas:
+        for room in lutron_area.rooms:
+            room_key = f"room_{lutron_area.area_id}_{room.room_id}"
+            area_value = area_mapping.get(room_key, "")
+            # Resolve area name for display
+            if area_value.startswith("__create__"):
+                area_display = area_value.replace("__create__", "")
+            elif area_value:
+                area_display = area_value
+            else:
+                area_display = room.name.title()
+
+            for output in room.outputs:
+                idx = str(len(device_list))
+                if output.output_type == "DIMMER":
+                    addr = normalize_address(output.address)
+                    is_dup = _is_duplicate_dimmer(handler, addr)
+                    label = f"Light: {output.name} ({area_display}) [{addr}]"
+                    if is_dup:
+                        label += " [ALREADY EXISTS]"
+                    else:
+                        default_selected.append(idx)
+                elif output.output_type == "QED SHADE":
+                    addr = normalize_address(output.address)
+                    is_dup = _is_duplicate_qed_cover(handler, addr)
+                    label = f"QED Shade: {output.name} ({area_display}) [{addr}]"
+                    if is_dup:
+                        label += " [ALREADY EXISTS]"
+                    else:
+                        default_selected.append(idx)
+                elif output.output_type == "MOTOR":
+                    addr = normalize_address(output.address)
+                    is_dup = _is_duplicate_rpm_cover(handler, addr)
+                    label = f"Motor Cover: {output.name} ({area_display}) [{addr}]"
+                    if is_dup:
+                        label += " [ALREADY EXISTS]"
+                    else:
+                        default_selected.append(idx)
+                elif output.output_type == "MAINTAINED OUTPUT":
+                    try:
+                        cco_addr, relay = get_cco_address_parts(output.address)
+                        addr = normalize_address(cco_addr)
+                        is_dup = _is_duplicate_cco(handler, addr, relay)
+                    except ValueError:
+                        addr = normalize_address(output.address)
+                        relay = 1
+                        is_dup = False
+                    label = f"CCO: {output.name} ({area_display}) [{addr}]:{relay}"
+                    if is_dup:
+                        label += " [ALREADY EXISTS]"
+                    else:
+                        default_selected.append(idx)
+                else:
+                    continue
+
+                device_list.append(
+                    {
+                        "type": output.output_type,
+                        "address": output.address,
+                        "name": output.name,
+                        "room_key": room_key,
+                        "area_display": area_display,
+                    }
+                )
+                selections[idx] = label
+
+            for keypad in room.keypads:
+                idx = str(len(device_list))
+                addr = normalize_address(keypad.address)
+                is_dup = _is_duplicate_keypad(handler, addr)
+                btn_count = len(keypad.buttons)
+                label = f"Keypad: {keypad.name} ({area_display}) [{addr}] ({btn_count} buttons)"
+                if is_dup:
+                    label += " [ALREADY EXISTS]"
+                else:
+                    default_selected.append(idx)
+
+                device_list.append(
+                    {
+                        "type": "KEYPAD",
+                        "address": keypad.address,
+                        "name": keypad.name,
+                        "room_key": room_key,
+                        "area_display": area_display,
+                        "buttons": [
+                            {
+                                "number": b.number,
+                                "name": b.name,
+                                "has_led": b.has_led,
+                                "release_delay": b.release_delay,
+                            }
+                            for b in keypad.buttons
+                        ],
+                    }
+                )
+                selections[idx] = label
+
+            for cci in room.cci_inputs:
+                idx = str(len(device_list))
+                addr = normalize_address(cci.address)
+                is_dup = _is_duplicate_cci(handler, addr, cci.input_number)
+                label = f"CCI Input {cci.input_number} ({area_display}) [{addr}]"
+                if is_dup:
+                    label += " [ALREADY EXISTS]"
+                else:
+                    default_selected.append(idx)
+
+                device_list.append(
+                    {
+                        "type": "CCI",
+                        "address": cci.address,
+                        "name": cci.name,
+                        "room_key": room_key,
+                        "area_display": area_display,
+                        "input_number": cci.input_number,
+                    }
+                )
+                selections[idx] = label
+
+    handler.flow_state["xml_device_list"] = device_list
+
+    if not selections:
+        raise SchemaFlowError("no_devices_in_xml")
+
+    return vol.Schema(
+        {vol.Optional("devices", default=default_selected): cv.multi_select(selections)}
+    )
+
+
+async def validate_xml_device_selection(
+    handler: SchemaCommonFlowHandler, user_input: dict[str, Any]
+) -> dict[str, Any]:
+    """Store selected device indices and determine next step."""
+    selected = user_input.get("devices", [])
+    handler.flow_state["xml_selected_devices"] = selected
+
+    # Determine which CCO devices were selected (need classification)
+    device_list = handler.flow_state["xml_device_list"]
+    cco_devices = []
+    cci_devices = []
+    for idx_str in selected:
+        idx = int(idx_str)
+        device = device_list[idx]
+        if device["type"] == "MAINTAINED OUTPUT":
+            cco_devices.append({"idx": idx, **device})
+        elif device["type"] == "CCI":
+            cci_devices.append({"idx": idx, **device})
+
+    handler.flow_state["xml_cco_to_classify"] = cco_devices
+    handler.flow_state["xml_cci_to_classify"] = cci_devices
+    return {}
+
+
+async def get_xml_cco_classify_schema(
+    handler: SchemaCommonFlowHandler,
+) -> vol.Schema | None:
+    """Build schema for classifying CCO devices.
+
+    Returns None if no CCO devices need classification (auto-skips step).
+    Each selected CCO/MAINTAINED OUTPUT device gets a SelectSelector
+    for choosing entity type (switch/light/lock/cover/climate/fan).
+    """
+    cco_devices = handler.flow_state.get("xml_cco_to_classify", [])
+    if not cco_devices:
+        return None
+
+    schema_dict: VolDictType = {}
+
+    for i, dev in enumerate(cco_devices):
+        key = f"cco_{i}"
+        schema_dict[vol.Required(key, default=CCO_TYPE_SWITCH)] = (
+            selector.SelectSelector(
+                selector.SelectSelectorConfig(
+                    options=CCO_ENTITY_TYPES,
+                    mode=selector.SelectSelectorMode.DROPDOWN,
+                )
+            )
+        )
+
+    return vol.Schema(schema_dict)
+
+
+async def validate_xml_cco_classify(
+    handler: SchemaCommonFlowHandler, user_input: dict[str, Any]
+) -> dict[str, Any]:
+    """Store CCO classifications."""
+    cco_devices = handler.flow_state.get("xml_cco_to_classify", [])
+    for i, dev in enumerate(cco_devices):
+        key = f"cco_{i}"
+        dev["entity_type"] = user_input.get(key, CCO_TYPE_SWITCH)
+    return {}
+
+
+async def get_xml_cci_classify_schema(
+    handler: SchemaCommonFlowHandler,
+) -> vol.Schema | None:
+    """Build schema for classifying CCI devices.
+
+    Returns None if no CCI devices need classification (auto-skips step).
+    Each selected CCI input gets a TextSelector for name and a SelectSelector
+    for device_class.
+    """
+    cci_devices = handler.flow_state.get("xml_cci_to_classify", [])
+    if not cci_devices:
+        return None
+
+    schema_dict: VolDictType = {}
+
+    for i, dev in enumerate(cci_devices):
+        name_key = f"cci_name_{i}"
+        class_key = f"cci_class_{i}"
+        default_name = dev.get("name", f"CCI Input {dev.get('input_number', i + 1)}")
+        schema_dict[vol.Required(name_key, default=default_name)] = (
+            selector.TextSelector()
+        )
+        schema_dict[vol.Optional(class_key)] = selector.SelectSelector(
+            selector.SelectSelectorConfig(
+                options=[
+                    selector.SelectOptionDict(value="door", label="Door"),
+                    selector.SelectOptionDict(value="window", label="Window"),
+                    selector.SelectOptionDict(value="motion", label="Motion"),
+                    selector.SelectOptionDict(value="opening", label="Opening"),
+                    selector.SelectOptionDict(value="occupancy", label="Occupancy"),
+                ],
+                mode=selector.SelectSelectorMode.DROPDOWN,
+            )
+        )
+
+    return vol.Schema(schema_dict)
+
+
+async def validate_xml_cci_classify(
+    handler: SchemaCommonFlowHandler, user_input: dict[str, Any]
+) -> dict[str, Any]:
+    """Store CCI classifications (name + device_class)."""
+    cci_devices = handler.flow_state.get("xml_cci_to_classify", [])
+    for i, dev in enumerate(cci_devices):
+        name_key = f"cci_name_{i}"
+        class_key = f"cci_class_{i}"
+        dev["name"] = user_input.get(name_key, dev.get("name", ""))
+        dev["device_class"] = user_input.get(class_key)
+    return {}
+
+
+async def get_xml_confirm_schema(
+    handler: SchemaCommonFlowHandler,
+) -> vol.Schema:
+    """Build confirmation summary schema (empty — just displays description)."""
     return vol.Schema({})
 
 
-async def validate_review_config(
+async def get_xml_confirm_description_placeholders(
+    handler: SchemaCommonFlowHandler,
+) -> dict[str, str]:
+    """Compute summary counts for the confirm step description."""
+    device_list = handler.flow_state.get("xml_device_list", [])
+    selected = handler.flow_state.get("xml_selected_devices", [])
+    counts: Counter[str] = Counter()
+    total_buttons = 0
+    for idx_str in selected:
+        idx = int(idx_str)
+        device = device_list[idx]
+        counts[device["type"]] += 1
+        if device["type"] == "KEYPAD":
+            total_buttons += len(device.get("buttons", []))
+
+    return {
+        "lights": str(counts.get("DIMMER", 0)),
+        "qed_shades": str(counts.get("QED SHADE", 0)),
+        "motor_covers": str(counts.get("MOTOR", 0)),
+        "cco_devices": str(counts.get("MAINTAINED OUTPUT", 0)),
+        "keypads": str(counts.get("KEYPAD", 0)),
+        "total_buttons": str(total_buttons),
+        "cci_inputs": str(counts.get("CCI", 0)),
+    }
+
+
+async def validate_xml_confirm_import(
     handler: SchemaCommonFlowHandler, user_input: dict[str, Any]
 ) -> dict[str, Any]:
-    """No-op for review."""
+    """Commit all selected XML devices to config entry options."""
+    device_list = handler.flow_state["xml_device_list"]
+    selected = handler.flow_state.get("xml_selected_devices", [])
+    area_mapping: dict[str, str] = handler.flow_state["xml_area_mapping"]
+    cco_devices = handler.flow_state.get("xml_cco_to_classify", [])
+    cci_devices = handler.flow_state.get("xml_cci_to_classify", [])
+
+    # Build CCO entity_type lookup by device_list index
+    cco_type_map: dict[int, str] = {}
+    for dev in cco_devices:
+        cco_type_map[dev["idx"]] = dev.get("entity_type", CCO_TYPE_SWITCH)
+
+    # Build CCI data lookup by device_list index (name + device_class from
+    # classification step are on the copies, not the originals in device_list)
+    cci_data_map: dict[int, dict[str, Any]] = {}
+    for dev in cci_devices:
+        cci_data_map[dev["idx"]] = dev
+
+    for idx_str in selected:
+        idx = int(idx_str)
+        device = device_list[idx]
+        device_type = device["type"]
+        room_key = device["room_key"]
+
+        # Resolve area — value is always a human-readable name
+        # (either "__create__Name", existing area name, or custom typed name).
+        area_value = area_mapping.get(room_key, "")
+        area: str | None = None
+        if area_value.startswith("__create__"):
+            area = area_value.replace("__create__", "")
+        elif area_value:
+            area = area_value
+
+        if device_type == "DIMMER":
+            addr = normalize_address(device["address"])
+            if _is_duplicate_dimmer(handler, addr):
+                continue
+            items = handler.options.setdefault(CONF_DIMMERS, [])
+            dimmer_config: dict[str, Any] = {
+                CONF_ADDR: addr,
+                CONF_NAME: device["name"] or DEFAULT_LIGHT_NAME,
+                CONF_RATE: DEFAULT_FADE_RATE,
+            }
+            if area:
+                dimmer_config[CONF_AREA] = area
+            items.append(dimmer_config)
+
+        elif device_type == "QED SHADE":
+            addr = normalize_address(device["address"])
+            if _is_duplicate_qed_cover(handler, addr):
+                continue
+            items = handler.options.setdefault(CONF_QED_COVERS, [])
+            qed_config: dict[str, Any] = {
+                CONF_ADDR: addr,
+                CONF_NAME: device["name"] or DEFAULT_QED_COVER_NAME,
+            }
+            if area:
+                qed_config[CONF_AREA] = area
+            items.append(qed_config)
+
+        elif device_type == "MOTOR":
+            addr = normalize_address(device["address"])
+            if _is_duplicate_rpm_cover(handler, addr):
+                continue
+            items = handler.options.setdefault(CONF_RPM_COVERS, [])
+            rpm_config: dict[str, Any] = {
+                CONF_ADDR: addr,
+                CONF_NAME: device["name"] or DEFAULT_RPM_COVER_NAME,
+            }
+            if area:
+                rpm_config[CONF_AREA] = area
+            items.append(rpm_config)
+
+        elif device_type == "MAINTAINED OUTPUT":
+            try:
+                cco_addr, relay = get_cco_address_parts(device["address"])
+                addr = normalize_address(cco_addr)
+            except ValueError:
+                continue
+            if _is_duplicate_cco(handler, addr, relay):
+                continue
+            entity_type = cco_type_map.get(idx, CCO_TYPE_SWITCH)
+            items = handler.options.setdefault(CONF_CCO_DEVICES, [])
+            cco_config: dict[str, Any] = {
+                CONF_ADDR: addr,
+                CONF_BUTTON_NUMBER: relay,
+                CONF_NAME: device["name"] or DEFAULT_CCO_NAME,
+                CONF_ENTITY_TYPE: entity_type,
+                CONF_INVERTED: False,
+            }
+            if area:
+                cco_config[CONF_AREA] = area
+            items.append(cco_config)
+
+        elif device_type == "KEYPAD":
+            addr = normalize_address(device["address"])
+            if _is_duplicate_keypad(handler, addr):
+                continue
+            items = handler.options.setdefault(CONF_KEYPADS, [])
+            buttons_config = []
+            for btn in device.get("buttons", []):
+                buttons_config.append(
+                    {
+                        CONF_NUMBER: btn["number"],
+                        CONF_NAME: btn["name"],
+                        CONF_LED: btn["has_led"],
+                        CONF_RELEASE_DELAY: btn["release_delay"],
+                    }
+                )
+            keypad_config: dict[str, Any] = {
+                CONF_ADDR: addr,
+                CONF_NAME: device["name"] or DEFAULT_KEYPAD_NAME,
+                CONF_BUTTONS: buttons_config,
+            }
+            if area:
+                keypad_config[CONF_AREA] = area
+            items.append(keypad_config)
+
+        elif device_type == "CCI":
+            addr = normalize_address(device["address"])
+            input_number = device.get("input_number", 1)
+            if _is_duplicate_cci(handler, addr, input_number):
+                continue
+            # Use classified data (name + device_class) from the CCI
+            # classification step if available, otherwise fall back to
+            # the original device_list entry.
+            cci_data = cci_data_map.get(idx, device)
+            items = handler.options.setdefault(CONF_CCI_DEVICES, [])
+            cci_config: dict[str, Any] = {
+                CONF_ADDR: addr,
+                CONF_INPUT_NUMBER: input_number,
+                CONF_NAME: cci_data.get("name") or DEFAULT_CCI_NAME,
+            }
+            if cci_data.get("device_class"):
+                cci_config[CONF_DEVICE_CLASS] = cci_data["device_class"]
+            if area:
+                cci_config[CONF_AREA] = area
+            items.append(cci_config)
+
     return {}
 
 
@@ -1396,7 +2360,7 @@ LIGHT_EDIT: VolDictType = {
             min=0,
             max=20,
             mode=selector.NumberSelectorMode.BOX,
-            step=0.01,
+            step=1,
             unit_of_measurement="s",
         )
     ),
@@ -1520,7 +2484,9 @@ DATA_SCHEMA_CONTROLLER_SETTINGS = vol.Schema(
 
 DATA_SCHEMA_ADD_RPM_COVER = vol.Schema(
     {
-        vol.Optional(CONF_NAME, default=DEFAULT_RPM_COVER_NAME): selector.TextSelector(),
+        vol.Optional(
+            CONF_NAME, default=DEFAULT_RPM_COVER_NAME
+        ): selector.TextSelector(),
         vol.Required(CONF_ADDR): selector.TextSelector(),
         vol.Optional(CONF_AREA): selector.AreaSelector(),
     }
@@ -1534,7 +2500,9 @@ DATA_SCHEMA_EDIT_RPM_COVER = vol.Schema(
 
 DATA_SCHEMA_ADD_QED_COVER = vol.Schema(
     {
-        vol.Optional(CONF_NAME, default=DEFAULT_QED_COVER_NAME): selector.TextSelector(),
+        vol.Optional(
+            CONF_NAME, default=DEFAULT_QED_COVER_NAME
+        ): selector.TextSelector(),
         vol.Required(CONF_ADDR): selector.TextSelector(),
         vol.Optional(CONF_AREA): selector.AreaSelector(),
     }
@@ -1543,6 +2511,50 @@ DATA_SCHEMA_ADD_QED_COVER = vol.Schema(
 DATA_SCHEMA_EDIT_QED_COVER = vol.Schema(
     {
         vol.Optional(CONF_NAME): selector.TextSelector(),
+    }
+)
+
+DATA_SCHEMA_ADD_CCI_DEVICE = vol.Schema(
+    {
+        vol.Optional(CONF_NAME, default=DEFAULT_CCI_NAME): selector.TextSelector(),
+        vol.Required(CONF_ADDR): selector.TextSelector(),
+        vol.Required(CONF_INPUT_NUMBER, default=1): selector.NumberSelector(
+            selector.NumberSelectorConfig(
+                min=1, max=24, step=1, mode=selector.NumberSelectorMode.BOX
+            )
+        ),
+        vol.Optional(CONF_DEVICE_CLASS): selector.SelectSelector(
+            selector.SelectSelectorConfig(
+                options=[
+                    selector.SelectOptionDict(value="door", label="Door"),
+                    selector.SelectOptionDict(value="window", label="Window"),
+                    selector.SelectOptionDict(value="motion", label="Motion"),
+                    selector.SelectOptionDict(value="opening", label="Opening"),
+                    selector.SelectOptionDict(value="occupancy", label="Occupancy"),
+                ],
+                mode=selector.SelectSelectorMode.DROPDOWN,
+            )
+        ),
+        vol.Optional(CONF_AREA): selector.AreaSelector(),
+    }
+)
+
+DATA_SCHEMA_EDIT_CCI_DEVICE = vol.Schema(
+    {
+        vol.Optional(CONF_NAME): selector.TextSelector(),
+        vol.Optional(CONF_DEVICE_CLASS): selector.SelectSelector(
+            selector.SelectSelectorConfig(
+                options=[
+                    selector.SelectOptionDict(value="door", label="Door"),
+                    selector.SelectOptionDict(value="window", label="Window"),
+                    selector.SelectOptionDict(value="motion", label="Motion"),
+                    selector.SelectOptionDict(value="opening", label="Opening"),
+                    selector.SelectOptionDict(value="occupancy", label="Occupancy"),
+                ],
+                mode=selector.SelectSelectorMode.DROPDOWN,
+            )
+        ),
+        vol.Optional(CONF_AREA): selector.AreaSelector(),
     }
 )
 
@@ -1555,10 +2567,12 @@ OPTIONS_FLOW = {
             "manage_dimmers",
             "manage_rpm_covers",
             "manage_qed_covers",
+            "manage_cci_devices",
             "manage_keypads",
             "controller_settings",
+            "time_sync",
             "import_csv",
-            "review_config",
+            "import_xml",
         ]
     ),
     "manage_cco_devices": SchemaFlowMenuStep(
@@ -1637,6 +2651,25 @@ OPTIONS_FLOW = {
     "remove_qed_cover": SchemaFlowFormStep(
         get_remove_qed_cover_schema, validate_user_input=validate_remove_qed_cover
     ),
+    "manage_cci_devices": SchemaFlowMenuStep(
+        ["add_cci_device", "select_edit_cci_device", "remove_cci_device"]
+    ),
+    "add_cci_device": SchemaFlowFormStep(
+        DATA_SCHEMA_ADD_CCI_DEVICE, validate_user_input=validate_add_cci_device
+    ),
+    "select_edit_cci_device": SchemaFlowFormStep(
+        get_select_cci_device_schema,
+        validate_user_input=validate_select_cci_device,
+        next_step="edit_cci_device",
+    ),
+    "edit_cci_device": SchemaFlowFormStep(
+        DATA_SCHEMA_EDIT_CCI_DEVICE,
+        suggested_values=get_edit_cci_device_suggested_values,
+        validate_user_input=validate_cci_device_edit,
+    ),
+    "remove_cci_device": SchemaFlowFormStep(
+        get_remove_cci_device_schema, validate_user_input=validate_remove_cci_device
+    ),
     "manage_keypads": SchemaFlowMenuStep(
         ["add_keypad", "select_edit_keypad", "remove_keypad"]
     ),
@@ -1675,6 +2708,12 @@ OPTIONS_FLOW = {
         suggested_values=get_controller_settings_suggested_values,
         validate_user_input=validate_controller_settings,
     ),
+    "time_sync": SchemaFlowFormStep(
+        get_time_sync_schema,
+        suggested_values=get_time_sync_suggested_values,
+        validate_user_input=validate_time_sync,
+        description_placeholders=get_time_sync_description_placeholders,
+    ),
     "import_csv": SchemaFlowFormStep(
         vol.Schema(
             {
@@ -1689,8 +2728,41 @@ OPTIONS_FLOW = {
     "confirm_import": SchemaFlowFormStep(
         get_confirm_import_schema, validate_user_input=validate_confirm_import
     ),
-    "review_config": SchemaFlowFormStep(
-        get_review_config_schema, validate_user_input=validate_review_config
+    "import_xml": SchemaFlowFormStep(
+        vol.Schema(
+            {
+                vol.Required("xml_file"): selector.TextSelector(
+                    selector.TextSelectorConfig(multiline=True)
+                )
+            }
+        ),
+        validate_user_input=async_parse_xml,
+        next_step="xml_area_mapping",
+    ),
+    "xml_area_mapping": SchemaFlowFormStep(
+        get_xml_area_mapping_schema,
+        validate_user_input=validate_xml_area_mapping,
+        next_step="xml_device_selection",
+    ),
+    "xml_device_selection": SchemaFlowFormStep(
+        get_xml_device_selection_schema,
+        validate_user_input=validate_xml_device_selection,
+        next_step="xml_classify_cco",
+    ),
+    "xml_classify_cco": SchemaFlowFormStep(
+        get_xml_cco_classify_schema,
+        validate_user_input=validate_xml_cco_classify,
+        next_step="xml_classify_cci",
+    ),
+    "xml_classify_cci": SchemaFlowFormStep(
+        get_xml_cci_classify_schema,
+        validate_user_input=validate_xml_cci_classify,
+        next_step="xml_confirm_import",
+    ),
+    "xml_confirm_import": SchemaFlowFormStep(
+        get_xml_confirm_schema,
+        validate_user_input=validate_xml_confirm_import,
+        description_placeholders=get_xml_confirm_description_placeholders,
     ),
 }
 
@@ -1702,7 +2774,8 @@ class HomeworksConfigFlowHandler(ConfigFlow, domain=DOMAIN):
     Non-secrets (devices, settings) are stored in entry.options.
     """
 
-    VERSION = 1
+    VERSION = 3
+    MINOR_VERSION = 2
 
     def __init__(self) -> None:
         """Initialize."""
@@ -1728,6 +2801,16 @@ class HomeworksConfigFlowHandler(ConfigFlow, domain=DOMAIN):
                     and entry.data.get(CONF_PORT) == port
                 ):
                     return self.async_abort(reason="already_configured")
+                if entry.options.get(CONF_CONTROLLER_ID) == controller_id:
+                    errors["base"] = "duplicated_controller_id"
+                    break
+
+            if errors:
+                return self.async_show_form(
+                    step_id="user",
+                    data_schema=DATA_SCHEMA_ADD_CONTROLLER,
+                    errors=errors,
+                )
 
             try:
                 await _try_connection(host, port, username, password)
@@ -1747,12 +2830,11 @@ class HomeworksConfigFlowHandler(ConfigFlow, domain=DOMAIN):
                     CONF_CCO_DEVICES: [],
                     CONF_DIMMERS: [],
                     CONF_KEYPADS: [],
+                    CONF_RPM_COVERS: [],
+                    CONF_QED_COVERS: [],
+                    CONF_CCI_DEVICES: [],
                     CONF_KLS_POLL_INTERVAL: DEFAULT_KLS_POLL_INTERVAL,
                     CONF_KLS_WINDOW_OFFSET: DEFAULT_KLS_WINDOW_OFFSET,
-                    # Legacy keys for migration
-                    CONF_CCOS: [],
-                    CONF_COVERS: [],
-                    CONF_LOCKS: [],
                 }
                 return self.async_create_entry(title=name, data=data, options=options)
 
@@ -1874,4 +2956,4 @@ class HomeworksConfigFlowHandler(ConfigFlow, domain=DOMAIN):
     @callback
     def async_get_options_flow(config_entry: ConfigEntry) -> SchemaOptionsFlowHandler:
         """Options flow handler."""
-        return SchemaOptionsFlowHandler(config_entry, OPTIONS_FLOW)
+        return SchemaOptionsFlowHandlerWithReload(config_entry, OPTIONS_FLOW)

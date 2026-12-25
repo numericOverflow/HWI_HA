@@ -3,8 +3,16 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from enum import Enum, auto
+
+from .hwi_protocol.messages import (
+    CCO_BUTTON_WINDOW_LENGTH,
+    CCO_BUTTON_WINDOW_OFFSET,
+    CCO_RELAY_CLOSED_DIGIT,  # noqa: F401 — re-exported for callers/tests
+    CCO_RELAY_OPEN_DIGIT,  # noqa: F401 — re-exported for callers/tests
+    cco_relay_digit_to_state,
+)
 
 
 class CCOEntityType(Enum):
@@ -32,7 +40,7 @@ class CCOAddress:
     button: int
 
     @classmethod
-    def from_string(cls, addr_str: str) -> "CCOAddress":
+    def from_string(cls, addr_str: str) -> CCOAddress:
         """Parse CCO address from string format.
 
         Accepts formats:
@@ -101,7 +109,7 @@ class DimmerAddress:
     parts: list[int]
 
     @classmethod
-    def from_string(cls, addr_str: str) -> "DimmerAddress":
+    def from_string(cls, addr_str: str) -> DimmerAddress:
         """Parse dimmer address from string."""
         addr_str = addr_str.strip("[]")
         parts = [int(p) for p in addr_str.split(":")]
@@ -131,20 +139,26 @@ class CCODevice:
         """Generate unique ID for this device."""
         return f"cco_{self.address.processor}_{self.address.link}_{self.address.address}_{self.address.button}"
 
-    def interpret_state(self, kls_digit: int) -> bool:
-        """Interpret KLS digit as ON/OFF state.
+    def interpret_state(self, kls_digit: int) -> bool | None:
+        """Interpret a CCO relay-window KLS digit as logical ON/OFF state.
 
-        KLS LED values for CCO feedback:
-        - 0 = not used/not applicable
-        - 1 = relay is OPEN (device OFF) - LED shows "close available"
-        - 2 = relay is CLOSED (device ON) - LED shows "open available"
-        - 3 = fast flash (not typically used for CCO)
+        Relay-window digit meanings (L232/cco_kls_state.htm):
+        - 1 = relay is OPEN (device OFF) - the resting value
+        - 2 = relay is CLOSED (device ON)
+        - anything else = no documented meaning
 
-        With inversion support for devices wired in reverse.
+        Returns None for an undocumented digit rather than guessing OFF.
+        CCO relays are latching, so a fabricated default is wrong about
+        half the time; an all-zero window also signals a misconfigured
+        window offset, which must not read as a confident OFF.
+
+        Inversion applies only to a known state — an unknown state stays
+        unknown regardless of how the device is wired.
         """
-        # LED=2 means relay is closed (device ON)
-        # LED=1 means relay is open (device OFF)
-        is_on = kls_digit == 2
+        is_on = cco_relay_digit_to_state(kls_digit)
+
+        if is_on is None:
+            return None
 
         if self.inverted:
             is_on = not is_on
@@ -192,13 +206,6 @@ class KeypadButton:
     release_delay: float = 0.0
 
 
-# CCO button window configuration
-# The 8 CCO relay states are embedded within the 24-digit KLS string.
-# Default: positions 10-17 (1-indexed) = indices 9-16 (0-indexed)
-CCO_BUTTON_WINDOW_OFFSET = 9  # 0-indexed start of 8-button window
-CCO_BUTTON_WINDOW_LENGTH = 8  # Number of buttons in window
-
-
 @dataclass
 class KLSState:
     """Represents the LED state of a keypad/CCO.
@@ -208,17 +215,18 @@ class KLSState:
     starts at 0-indexed position 9 (1-indexed position 10) by default.
 
     Example:
-        KLS string: 000000000222112110000000
+        KLS string: 000000000121111110000000
                     ^^^^^^^^^        ^^^^^^^^
-                    ignored   22211211  ignored
+                    ignored   12111111  ignored
                               └─ 8-button window (indices 9-16)
 
-        Button 6 → index 9 + 5 = 14 → digit '2' → OFF
+        Button 1 → index 9 + 0 = 9 → digit '1' → OFF (solid LED)
+        Button 2 → index 9 + 1 = 10 → digit '2' → ON (flashing LED)
     """
 
     address: str  # Normalized [pp:ll:aa] format
     led_states: list[int]  # 24 integers (0-3)
-    timestamp: datetime = field(default_factory=datetime.now)
+    timestamp: datetime = field(default_factory=lambda: datetime.now(UTC))
 
     def get_button_state(self, button: int) -> int:
         """Get raw LED state for a specific button (1-24).
@@ -230,43 +238,51 @@ class KLSState:
             return self.led_states[button - 1]  # Convert to 0-indexed
         return 0
 
+    def get_cco_relay_digit(
+        self,
+        button: int,
+        window_offset: int = CCO_BUTTON_WINDOW_OFFSET,
+    ) -> int | None:
+        """Get the raw relay-window digit for a CCO relay.
+
+        Args:
+            button: Button/relay number (1-8)
+            window_offset: 0-indexed start of the 8-relay window (default: 9)
+
+        Returns:
+            The raw digit, or None if the relay number is out of range or
+            the offset places it past the end of the string.
+        """
+        if not (1 <= button <= CCO_BUTTON_WINDOW_LENGTH):
+            return None
+
+        index = window_offset + (button - 1)
+
+        if index >= len(self.led_states):
+            return None
+
+        return self.led_states[index]
+
     def get_cco_state(
         self,
         button: int,
         window_offset: int = CCO_BUTTON_WINDOW_OFFSET,
-    ) -> bool:
-        """Get CCO relay state from the button window.
-
-        The CCO relay states are embedded in a specific 8-digit window
-        within the 24-digit KLS string. By default, this window starts
-        at 0-indexed position 9 (1-indexed position 10).
+    ) -> bool | None:
+        """Get CCO relay state from the relay window.
 
         Args:
             button: Button/relay number (1-8)
-            window_offset: 0-indexed start of the 8-button window (default: 9)
+            window_offset: 0-indexed start of the 8-relay window (default: 9)
 
         Returns:
-            True if relay is closed/ON (digit value is 2)
-            False if relay is open/OFF (digit value is 1 or other)
-
-        Example:
-            For "000000000221111110000000":
-            - Button 4 → index = 9 + 3 = 12 → digit '1' → False (OFF)
-
-            For "000000000221211110000000":
-            - Button 4 → index = 9 + 3 = 12 → digit '2' → True (ON)
+            True if the relay is closed (ON), False if open (OFF), or None
+            if the position is unreadable or the digit has no documented
+            meaning. None means "unknown" and must not be shown as OFF.
         """
-        if not (1 <= button <= CCO_BUTTON_WINDOW_LENGTH):
-            return False
-
-        # Calculate index: window_offset + (button - 1)
-        index = window_offset + (button - 1)
-
-        if index >= len(self.led_states):
-            return False
-
-        # 2 = ON (relay closed), 1 = OFF (relay open)
-        return self.led_states[index] == 2
+        digit = self.get_cco_relay_digit(button, window_offset)
+        if digit is None:
+            return None
+        return cco_relay_digit_to_state(digit)
 
 
 @dataclass
@@ -283,12 +299,12 @@ class ControllerHealth:
 
     def record_message(self) -> None:
         """Record that a message was received."""
-        self.last_message_time = datetime.now(timezone.utc)
+        self.last_message_time = datetime.now(UTC)
 
     def record_kls(self) -> None:
         """Record that a KLS message was received."""
-        self.last_kls_time = datetime.now(timezone.utc)
-        self.last_message_time = datetime.now(timezone.utc)
+        self.last_kls_time = datetime.now(UTC)
+        self.last_message_time = datetime.now(UTC)
 
     def record_reconnect(self) -> None:
         """Record a reconnection event."""
@@ -305,26 +321,19 @@ class ControllerHealth:
         self.last_error = error
 
 
-def normalize_address(addr: str) -> str:
-    """Normalize Homeworks address format.
+@dataclass(frozen=True)
+class ClockReading:
+    """One midnight-safe read of the controller clock."""
 
-    Converts various address formats to standard [##:##:##...] format.
-    Examples:
-        1:2:3:4 -> [01:02:03:04]
-        [1:2:3:4] -> [01:02:03:04]
-        1:2:3 -> [01:02:03]
-    """
-    # Remove brackets if present
-    addr = addr.strip("[]")
+    controller: datetime  # Naive controller wall time
+    received_utc: datetime  # Timestamp of the RST2 reply
+    dst: bool | None  # None when RDST was not read
 
-    # Split into parts
-    parts = addr.split(":")
 
-    # Pad each part with leading zeros
-    parts = [part.zfill(2) for part in parts]
-
-    # Reconstruct with brackets
-    return f"[{':'.join(parts)}]"
+try:
+    from .hwi_protocol.protocol import normalize_address
+except ImportError:
+    from hwi_protocol.protocol import normalize_address  # noqa: F401 — standalone test mode
 
 
 def parse_kls_address(addr: str) -> tuple[int, int, int]:

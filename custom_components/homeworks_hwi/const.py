@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
 from typing import Final
 
 DOMAIN: Final = "homeworks_hwi"
@@ -52,8 +53,64 @@ CONF_DEVICE_CLASS: Final = "device_class"
 CONF_KLS_POLL_INTERVAL: Final = "kls_poll_interval"
 CONF_KLS_WINDOW_OFFSET: Final = "kls_window_offset"
 
+# Controller clock sync settings
+CONF_CLOCK_SYNC_ENABLED: Final = "clock_sync_enabled"
+DEFAULT_CLOCK_SYNC_ENABLED: Final = False
+CONF_CLOCK_SYNC_TIMEZONE: Final = "clock_sync_timezone"
+CLOCK_SYNC_TZ_AUTO: Final = "auto"
+CONF_CLOCK_SYNC_FREQUENCY: Final = "clock_sync_frequency"
+CLOCK_SYNC_FREQ_WEEKLY: Final = "weekly"
+CLOCK_SYNC_FREQ_MONTHLY_FIRST: Final = "monthly_first"
+CONF_CLOCK_SYNC_WEEKDAY: Final = "clock_sync_weekday"
+DEFAULT_CLOCK_SYNC_WEEKDAY: Final = "sun"
+# The index of each weekday equals date.weekday()
+CLOCK_SYNC_WEEKDAYS: Final = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+CONF_CLOCK_SYNC_TIME: Final = "clock_sync_time"
+DEFAULT_CLOCK_SYNC_TIME: Final = "04:00:00"
+CONF_CLOCK_SYNC_MANAGE_DST: Final = "clock_sync_manage_dst"
+DEFAULT_CLOCK_SYNC_MANAGE_DST: Final = False
+# The slowest observed clock reply was 47 ms
+CLOCK_REPLY_TIMEOUT_S: Final = 2.0
+# Stays above the 1 s phase error of ST (whole seconds only)
+CLOCK_SYNC_RETRY_THRESHOLD_S: Final = 2.0
+CLOCK_SYNC_MAX_RETRIES: Final = 1
+DST_JOB_SETTLE: Final = timedelta(minutes=5)
+DST_SEARCH_HORIZON: Final = timedelta(days=366)
+DST_SEARCH_STEP: Final = timedelta(hours=1)
+
+# Controller clock sync status (states of the "Last clock sync" sensor)
+CLOCK_SYNC_STATUS_NEVER_SYNCED: Final = "never_synced"
+CLOCK_SYNC_STATUS_SYNCING: Final = "syncing"
+CLOCK_SYNC_STATUS_SUCCESS: Final = "success"
+CLOCK_SYNC_STATUS_FAILED: Final = "failed"
+CLOCK_SYNC_STATUS_SKIPPED: Final = "skipped"
+CLOCK_SYNC_STATUSES: Final = (
+    CLOCK_SYNC_STATUS_NEVER_SYNCED,
+    CLOCK_SYNC_STATUS_SYNCING,
+    CLOCK_SYNC_STATUS_SUCCESS,
+    CLOCK_SYNC_STATUS_FAILED,
+    CLOCK_SYNC_STATUS_SKIPPED,
+)
+# What started a clock sync attempt
+CLOCK_SYNC_TRIGGER_BUTTON: Final = "button"
+CLOCK_SYNC_TRIGGER_SCHEDULED: Final = "scheduled"
+CLOCK_SYNC_TRIGGER_DST_TRANSITION: Final = "dst_transition"
+CLOCK_SYNC_TRIGGER_RECONNECT: Final = "reconnect"
+# Clock sync status attributes
+ATTR_SYNCED_AT: Final = "synced_at"
+ATTR_LAST_ATTEMPT: Final = "last_attempt"
+ATTR_TRIGGER: Final = "trigger"
+ATTR_OFFSET_BEFORE: Final = "offset_before"
+ATTR_OFFSET_AFTER: Final = "offset_after"
+ATTR_LAST_ERROR: Final = "last_error"
+
 # Default values
-DEFAULT_FADE_RATE: Final = 0.01
+DEFAULT_FADE_RATE: Final = 0
+# Fade rate that older versions saved as the default. It went out as "0.0"
+# (instant), so the v3.2 migration rewrites it to DEFAULT_FADE_RATE.
+LEGACY_DEFAULT_FADE_RATE: Final = 0.01
+# HA brightness 1-255 maps to L232 intensity 1-100 percent.
+DIMMER_BRIGHTNESS_SCALE: Final = (1, 100)
 DEFAULT_BUTTON_NAME: Final = "Homeworks button"
 DEFAULT_KEYPAD_NAME: Final = "Homeworks keypad"
 DEFAULT_LIGHT_NAME: Final = "Homeworks light"
@@ -62,6 +119,7 @@ DEFAULT_COVER_NAME: Final = "Homeworks Cover"
 DEFAULT_RPM_COVER_NAME: Final = "Homeworks Motor Cover"
 DEFAULT_QED_COVER_NAME: Final = "Homeworks QED Shade"
 DEFAULT_FAN_NAME: Final = "Homeworks Fan"
+DEFAULT_CLIMATE_NAME: Final = "Homeworks Climate"
 DEFAULT_LOCK_NAME: Final = "Homeworks Lock"
 DEFAULT_SWITCH_NAME: Final = "Homeworks Switch"
 DEFAULT_CCI_NAME: Final = "Homeworks Input"
@@ -69,6 +127,22 @@ DEFAULT_CCI_NAME: Final = "Homeworks Input"
 # Polling intervals (in seconds)
 DEFAULT_KLS_POLL_INTERVAL: Final = 10
 DEFAULT_DIMMER_POLL_INTERVAL: Final = 30
+
+# Default release delay for Master Raise/Lower buttons (seconds).
+# These buttons require a KBR (release) command to stop dimmer ramping.
+# Without a non-zero delay, KBP fires but KBR never follows, causing
+# the dimmer to ramp to min/max uncontrollably.
+DEFAULT_RAISE_LOWER_RELEASE_DELAY: Final = 0.5
+# RPM motor command values (FADEDIM levels for HW-RPM-4M-230 modules)
+RPM_MOTOR_UP: Final = 16
+RPM_MOTOR_DOWN: Final = 35
+RPM_MOTOR_STOP: Final = 0
+# Maximum delay allowed in send_command service (milliseconds)
+MAX_COMMAND_DELAY_MS: Final = 60000
+
+# CSV import limits
+MAX_CSV_SIZE: Final = 1_000_000  # 1MB
+MAX_CSV_ROWS: Final = 5000
 
 # KLS button window (0-indexed start of 8-button window in 24-digit KLS string)
 DEFAULT_KLS_WINDOW_OFFSET: Final = 9
@@ -86,6 +160,24 @@ EVENT_BUTTON_PRESS: Final = "homeworks_button_press"
 EVENT_BUTTON_RELEASE: Final = "homeworks_button_release"
 EVENT_BUTTON_HOLD: Final = "homeworks_button_hold"
 EVENT_BUTTON_DOUBLE_TAP: Final = "homeworks_button_double_tap"
+
+# Event types reported by keypad button event entities.
+# These match the values dispatched by the coordinator for the
+# KBP / KBR / KBH / KBDT monitoring messages, in that order.
+BUTTON_EVENT_PRESSED: Final = "pressed"
+BUTTON_EVENT_RELEASED: Final = "released"
+BUTTON_EVENT_HOLD: Final = "hold"
+BUTTON_EVENT_DOUBLE_TAP: Final = "double_tap"
+BUTTON_EVENT_TYPES: Final = (
+    BUTTON_EVENT_PRESSED,
+    BUTTON_EVENT_RELEASED,
+    BUTTON_EVENT_HOLD,
+    BUTTON_EVENT_DOUBLE_TAP,
+)
+
+# Entity state attributes
+ATTR_HOMEWORKS_ADDRESS: Final = "homeworks_address"
+ATTR_BUTTON_NUMBER: Final = "button_number"
 
 # Service names
 SERVICE_SEND_COMMAND: Final = "send_command"

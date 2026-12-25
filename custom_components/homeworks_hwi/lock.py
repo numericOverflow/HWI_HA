@@ -6,111 +6,46 @@ import logging
 from typing import Any
 
 from homeassistant.components.lock import LockEntity
-from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import CONF_NAME
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from . import HomeworksData, resolve_area_name
+from . import HomeworksHWIConfigEntry, create_cco_entities_for_type
 from .const import (
-    CONF_ADDR,
-    CONF_AREA,
-    CONF_BUTTON_NUMBER,
-    CONF_CCO_DEVICES,
-    CONF_CONTROLLER_ID,
-    CONF_ENTITY_TYPE,
-    CONF_INVERTED,
-    CONF_LOCKS,
-    CONF_RELAY_NUMBER,
     CCO_TYPE_LOCK,
+    CONF_CONTROLLER_ID,
     DEFAULT_LOCK_NAME,
     DOMAIN,
 )
 from .coordinator import HomeworksCoordinator
-from .models import CCOAddress, CCODevice, CCOEntityType, normalize_address
+from .models import CCODevice, CCOEntityType
 
 _LOGGER = logging.getLogger(__name__)
 
+PARALLEL_UPDATES = 0
+
 
 async def async_setup_entry(
-    hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback
+    hass: HomeAssistant,
+    entry: HomeworksHWIConfigEntry,
+    async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Set up Homeworks locks."""
-    data: HomeworksData = hass.data[DOMAIN][entry.entry_id]
+    data = entry.runtime_data
     coordinator = data.coordinator
     controller_id = entry.options[CONF_CONTROLLER_ID]
-    entities: list[HomeworksCCOLock] = []
 
-    # New-style CCO devices with type=lock
-    for device_config in entry.options.get(CONF_CCO_DEVICES, []):
-        if device_config.get(CONF_ENTITY_TYPE) != CCO_TYPE_LOCK:
-            continue
-
-        try:
-            addr_str = device_config[CONF_ADDR]
-            # Check CONF_BUTTON_NUMBER (new) then CONF_RELAY_NUMBER (legacy)
-            button = device_config.get(
-                CONF_BUTTON_NUMBER, device_config.get(CONF_RELAY_NUMBER, 1)
-            )
-
-            if "," not in addr_str:
-                full_addr = f"{addr_str},{button}"
-            else:
-                full_addr = addr_str
-
-            address = CCOAddress.from_string(full_addr)
-
-            device = CCODevice(
-                address=address,
-                name=device_config.get(CONF_NAME, DEFAULT_LOCK_NAME),
-                entity_type=CCOEntityType.LOCK,
-                inverted=device_config.get(CONF_INVERTED, False),
-                area=resolve_area_name(hass, device_config.get(CONF_AREA)),
-            )
-
-            entity = HomeworksCCOLock(
-                coordinator=coordinator,
-                controller_id=controller_id,
-                device=device,
-            )
-            entities.append(entity)
-
-        except Exception as err:
-            _LOGGER.error("Failed to create lock for %s: %s", device_config, err)
-
-    # Legacy locks format
-    for lock_config in entry.options.get(CONF_LOCKS, []):
-        try:
-            addr = normalize_address(lock_config[CONF_ADDR])
-            relay = lock_config.get(CONF_RELAY_NUMBER, 1)
-            parts = addr.strip("[]").split(":")
-
-            address = CCOAddress(
-                processor=int(parts[0]),
-                link=int(parts[1]),
-                address=int(parts[2]),
-                button=relay,
-            )
-
-            device = CCODevice(
-                address=address,
-                name=lock_config.get(CONF_NAME, DEFAULT_LOCK_NAME),
-                entity_type=CCOEntityType.LOCK,
-                inverted=lock_config.get(CONF_INVERTED, False),
-                area=resolve_area_name(hass, lock_config.get(CONF_AREA)),
-            )
-
-            entity = HomeworksCCOLock(
-                coordinator=coordinator,
-                controller_id=controller_id,
-                device=device,
-            )
-            entities.append(entity)
-
-        except Exception as err:
-            _LOGGER.error("Failed to create legacy lock for %s: %s", lock_config, err)
+    entities = create_cco_entities_for_type(
+        hass,
+        entry,
+        coordinator,
+        controller_id,
+        CCO_TYPE_LOCK,
+        CCOEntityType.LOCK,
+        HomeworksCCOLock,
+        DEFAULT_LOCK_NAME,
+    )
 
     if entities:
         _LOGGER.debug("Adding %d lock entities", len(entities))
@@ -138,7 +73,8 @@ class HomeworksCCOLock(CoordinatorEntity[HomeworksCoordinator], LockEntity):
         self._device = device
         self._controller_id = controller_id
 
-        self._entity_name = device.name
+        self._attr_has_entity_name = True
+        self._attr_name = None
         self._attr_unique_id = f"homeworks.{controller_id}.lock.{device.unique_id}.v2"
         device_info = DeviceInfo(
             identifiers={(DOMAIN, f"{controller_id}.lock.{device.address}.v2")},
@@ -155,21 +91,24 @@ class HomeworksCCOLock(CoordinatorEntity[HomeworksCoordinator], LockEntity):
         }
 
     @property
-    def name(self) -> str:
-        """Return the name of the entity."""
-        return self._entity_name
-
-    @property
-    def is_locked(self) -> bool:
-        """Return True if the lock is locked.
+    def is_locked(self) -> bool | None:
+        """Return True if the lock is locked, or None if not yet known.
 
         Locked = CCO relay closed (ON state from KLS).
+        Inversion is already handled by the coordinator's state engine.
+        None (shown as "unknown") means the processor has not yet reported
+        this relay's position. A CCO relay latches, so there is no safe
+        state to assume in the meantime.
         """
-        is_on = self.coordinator.get_cco_state(self._device.address)
+        return self.coordinator.get_cco_state(self._device.address)
 
-        if self._device.inverted:
-            return not is_on
-        return is_on
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """Return CCO address and relay feedback details."""
+        return {
+            **self._attr_extra_state_attributes,
+            **self.coordinator.get_cco_diagnostics(self._device.address),
+        }
 
     @callback
     def _handle_coordinator_update(self) -> None:
@@ -179,31 +118,23 @@ class HomeworksCCOLock(CoordinatorEntity[HomeworksCoordinator], LockEntity):
     async def async_lock(self, **kwargs: Any) -> None:
         """Lock the lock (close the CCO relay)."""
         _LOGGER.debug("Locking: %s", self._device.address)
-
-        if self._device.inverted:
-            await self.coordinator.async_cco_open(self._device.address)
-        else:
-            await self.coordinator.async_cco_close(self._device.address)
-        # Optimistic state update is handled by coordinator
+        await self.coordinator.async_cco_turn_on(self._device)
 
     async def async_unlock(self, **kwargs: Any) -> None:
         """Unlock the lock (open the CCO relay)."""
         _LOGGER.debug("Unlocking: %s", self._device.address)
-
-        if self._device.inverted:
-            await self.coordinator.async_cco_close(self._device.address)
-        else:
-            await self.coordinator.async_cco_open(self._device.address)
-        # Optimistic state update is handled by coordinator
+        await self.coordinator.async_cco_turn_off(self._device)
 
     async def async_added_to_hass(self) -> None:
         """Register with coordinator when added to hass."""
         await super().async_added_to_hass()
 
-        # Ensure device is registered
+        # Ensure device is registered. The coordinator pre-registers module
+        # addresses from config and sweeps them on the first refresh, so no
+        # per-entity RKLS is needed — one request per module, not per relay.
         self.coordinator.register_cco_device(self._device)
 
-        # Request initial state
-        await self.coordinator.async_request_keypad_led_states(
-            self._device.address.to_kls_address()
-        )
+    async def async_will_remove_from_hass(self) -> None:
+        """Unregister CCO device when removed from hass."""
+        self.coordinator.unregister_cco_device(self._device.address)
+        await super().async_will_remove_from_hass()

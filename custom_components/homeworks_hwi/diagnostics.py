@@ -5,20 +5,22 @@ from __future__ import annotations
 from typing import Any
 
 from homeassistant.components.diagnostics import async_redact_data
-from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import CONF_HOST, CONF_PASSWORD, CONF_USERNAME
+from homeassistant.const import (
+    CONF_HOST,
+    CONF_PASSWORD,
+    CONF_USERNAME,
+)
 from homeassistant.core import HomeAssistant
 
-from . import HomeworksData
+from . import HomeworksHWIConfigEntry
 from .const import (
+    CONF_CCI_DEVICES,
     CONF_CCO_DEVICES,
-    CONF_CCOS,
     CONF_CONTROLLER_ID,
-    CONF_COVERS,
     CONF_DIMMERS,
     CONF_KEYPADS,
-    CONF_LOCKS,
-    DOMAIN,
+    CONF_QED_COVERS,
+    CONF_RPM_COVERS,
 )
 
 # Keys to redact from diagnostics
@@ -30,10 +32,10 @@ TO_REDACT = {
 
 
 async def async_get_config_entry_diagnostics(
-    hass: HomeAssistant, entry: ConfigEntry
+    hass: HomeAssistant, entry: HomeworksHWIConfigEntry
 ) -> dict[str, Any]:
     """Return diagnostics for a config entry."""
-    data: HomeworksData = hass.data[DOMAIN][entry.entry_id]
+    data = entry.runtime_data
     coordinator = data.coordinator
 
     # Collect health metrics
@@ -55,29 +57,36 @@ async def async_get_config_entry_diagnostics(
     # Collect device counts
     device_counts = {
         "cco_devices": len(entry.options.get(CONF_CCO_DEVICES, [])),
-        "legacy_ccos": len(entry.options.get(CONF_CCOS, [])),
-        "legacy_covers": len(entry.options.get(CONF_COVERS, [])),
-        "legacy_locks": len(entry.options.get(CONF_LOCKS, [])),
         "dimmers": len(entry.options.get(CONF_DIMMERS, [])),
         "keypads": len(entry.options.get(CONF_KEYPADS, [])),
+        "rpm_covers": len(entry.options.get(CONF_RPM_COVERS, [])),
+        "qed_covers": len(entry.options.get(CONF_QED_COVERS, [])),
+        "cci_devices": len(entry.options.get(CONF_CCI_DEVICES, [])),
     }
 
     # Collect registered CCO states (without addresses)
     cco_state_summary = {
-        "total_registered": len(coordinator._cco_devices),
-        "states_cached": len(coordinator._cco_states),
+        "total_registered": coordinator.cco_device_count,
+        "states_cached": coordinator.cco_state_count,
+        # Relays still awaiting their first KLS report. A persistently
+        # non-zero count on a live system usually means a wrong KLS window
+        # offset or a module that is not reporting.
+        "unknown_count": coordinator.cco_unknown_count,
     }
 
     # Collect KLS cache info
     kls_cache_info = {
-        "addresses_monitored": len(coordinator._kls_poll_addresses),
-        "states_cached": len(coordinator._keypad_led_states),
+        "addresses_monitored": coordinator.kls_poll_address_count,
+        "states_cached": coordinator.keypad_led_state_count,
+        # Seconds since the last KLS per module. Diagnostics only — entity
+        # state is never gated on staleness.
+        "last_kls_age_s": coordinator.kls_last_seen_ages(),
     }
 
     # Collect dimmer state info
     dimmer_state_info = {
-        "addresses_registered": len(coordinator._dimmer_addresses),
-        "states_cached": len(coordinator._dimmer_states),
+        "addresses_registered": coordinator.dimmer_address_count,
+        "states_cached": coordinator.dimmer_state_count,
     }
 
     return {

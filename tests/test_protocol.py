@@ -1,25 +1,20 @@
-"""Tests for the pyhomeworks protocol layer.
-
-These tests run WITHOUT Home Assistant dependencies.
-"""
+"""Tests for the pyhomeworks protocol layer."""
 
 import pytest
 
-# Direct imports from pyhomeworks package (no HA deps)
-from pyhomeworks import (
-    MessageParser,
-    normalize_address,
-    parse_address,
-    KLSMessage,
-    DimmerLevelMessage,
+from custom_components.homeworks_hwi.hwi_protocol import (
     ButtonEventMessage,
     ButtonEventType,
-    KeypadEnableMessage,
+    DimmerLevelMessage,
     GrafikEyeSceneMessage,
+    KLSMessage,
+    MessageParser,
     SivoiaSceneMessage,
     UnknownMessage,
+    commands,
+    normalize_address,
+    parse_address,
 )
-from pyhomeworks import commands
 
 
 class TestNormalizeAddress:
@@ -101,6 +96,36 @@ class TestMessageParser:
             assert msg.source == source
             assert msg.button == 5
 
+    def test_parse_without_spaces_after_commas(self):
+        """Spaces after commas are insignificant (L232/command_formatting.htm).
+
+        Parsing must key off the comma alone, not ", " — otherwise a processor
+        emitting compact frames would drop every button press into UnknownMessage.
+        """
+        parser = MessageParser()
+
+        messages = parser.feed(b"KBP,[01:04:04],1\r\n")
+        assert len(messages) == 1
+        msg = messages[0]
+        assert isinstance(msg, ButtonEventMessage)
+        assert msg.address == "[01:04:04]"
+        assert msg.button == 1
+        assert msg.event_type == ButtonEventType.PRESSED
+
+        parser.reset()
+        messages = parser.feed(b"KLS,[02:06:03],000000000222112110000000\r\n")
+        assert isinstance(messages[0], KLSMessage)
+        assert messages[0].address == "[02:06:03]"
+
+    def test_parse_with_extra_whitespace(self):
+        """Padded fields parse identically to compact ones."""
+        parser = MessageParser()
+
+        messages = parser.feed(b"KBH,   [01:04:04] ,  7 \r\n")
+        assert len(messages) == 1
+        assert messages[0].button == 7
+        assert messages[0].event_type == ButtonEventType.HOLD
+
     def test_parse_kes_message(self):
         parser = MessageParser()
 
@@ -161,7 +186,9 @@ class TestMessageParser:
 
     def test_multiple_messages_in_one_chunk(self):
         parser = MessageParser()
-        data = b"KLS, [02:06:03], 000000000000000000000000\r\nDL, [01:01:00:02:04], 50\r\n"
+        data = (
+            b"KLS, [02:06:03], 000000000000000000000000\r\nDL, [01:01:00:02:04], 50\r\n"
+        )
         messages = parser.feed(data)
 
         assert len(messages) == 2
@@ -190,22 +217,22 @@ class TestKLSButtonWindow:
     """
 
     def test_button_6_sample_1_is_off(self):
-        """KLS, [02:06:03], 000000000222112110000000 -> button 6 = OFF"""
+        """KLS, [02:06:03], 000000000222112110000000 -> button 6 = ON (digit 2)"""
         parser = MessageParser()
         data = b"KLS, [02:06:03], 000000000222112110000000\r\n"
         msg = parser.feed(data)[0]
 
-        # Button 6: index = 9 + 5 = 14, digit = 2 = OFF
-        assert msg.get_cco_relay_state(6) is False
+        # Button 6: index = 9 + 5 = 14, digit = 2 = ON (relay closed)
+        assert msg.get_cco_relay_state(6) is True
 
     def test_button_6_sample_2_is_on(self):
-        """KLS, [02:06:03], 000000000222111110000000 -> button 6 = ON"""
+        """KLS, [02:06:03], 000000000222111110000000 -> button 6 = OFF (digit 1)"""
         parser = MessageParser()
         data = b"KLS, [02:06:03], 000000000222111110000000\r\n"
         msg = parser.feed(data)[0]
 
-        # Button 6: index = 9 + 5 = 14, digit = 1 = ON
-        assert msg.get_cco_relay_state(6) is True
+        # Button 6: index = 9 + 5 = 14, digit = 1 = OFF (relay open)
+        assert msg.get_cco_relay_state(6) is False
 
     def test_all_8_buttons_sample_1(self):
         """Verify all 8 button states in sample 1."""
@@ -214,12 +241,21 @@ class TestKLSButtonWindow:
         msg = parser.feed(data)[0]
 
         # Window: 22211211
-        expected = {1: False, 2: False, 3: False, 4: True,
-                    5: True, 6: False, 7: True, 8: True}
+        expected = {
+            1: True,
+            2: True,
+            3: True,
+            4: False,
+            5: False,
+            6: True,
+            7: False,
+            8: False,
+        }
 
         for button, expected_state in expected.items():
-            assert msg.get_cco_relay_state(button) == expected_state, \
+            assert msg.get_cco_relay_state(button) == expected_state, (
                 f"Button {button}: expected {expected_state}"
+            )
 
     def test_all_8_buttons_sample_2(self):
         """Verify all 8 button states in sample 2."""
@@ -228,19 +264,51 @@ class TestKLSButtonWindow:
         msg = parser.feed(data)[0]
 
         # Window: 22211111
-        expected = {1: False, 2: False, 3: False, 4: True,
-                    5: True, 6: True, 7: True, 8: True}
+        expected = {
+            1: True,
+            2: True,
+            3: True,
+            4: False,
+            5: False,
+            6: False,
+            7: False,
+            8: False,
+        }
 
         for button, expected_state in expected.items():
             assert msg.get_cco_relay_state(button) == expected_state
 
     def test_button_out_of_range(self):
+        """Relay numbers outside 1-8 are unknown, not OFF."""
         parser = MessageParser()
         data = b"KLS, [02:06:03], 000000000111111110000000\r\n"
         msg = parser.feed(data)[0]
 
-        assert msg.get_cco_relay_state(0) is False
-        assert msg.get_cco_relay_state(9) is False
+        assert msg.get_cco_relay_state(0) is None
+        assert msg.get_cco_relay_state(9) is None
+        assert msg.get_cco_relay_digit(0) is None
+        assert msg.get_cco_relay_digit(9) is None
+
+
+# L232 time fields (fade, delay, flash rate, SVSS delay): seconds -> HH:MM:SS.
+TIME_FIELD_CASES = [
+    (0, "00:00:00"),
+    (0.004, "00:00:01"),
+    (0.01, "00:00:01"),
+    (0.4, "00:00:01"),
+    (0.5, "00:00:01"),
+    (0.99, "00:00:01"),
+    (1.0, "00:00:01"),
+    (1.5, "00:00:01"),
+    (1.99, "00:00:01"),
+    (1.996, "00:00:02"),
+    (2.0, "00:00:02"),
+    (20, "00:00:20"),
+    (59.9, "00:00:59"),
+    (90, "00:01:30"),
+    (3600, "01:00:00"),
+    (-1, "00:00:00"),
+]
 
 
 class TestCommandBuilders:
@@ -248,11 +316,124 @@ class TestCommandBuilders:
 
     def test_fade_dim(self):
         cmd = commands.fade_dim("[01:01:00:02:04]", 75.0, 2.0, 0.5)
-        assert cmd == "FADEDIM, 75.0, 2.0, 0.5, [01:01:00:02:04]"
+        assert cmd == "FADEDIM, 75, 00:00:02, 00:00:01, [01:01:00:02:04]"
 
     def test_fade_dim_defaults(self):
         cmd = commands.fade_dim("[01:01:00:02:04]", 100.0)
-        assert cmd == "FADEDIM, 100.0, 0.0, 0.0, [01:01:00:02:04]"
+        assert cmd == "FADEDIM, 100, 00:00:00, 00:00:00, [01:01:00:02:04]"
+
+    @pytest.mark.parametrize(
+        ("value", "expected"),
+        [
+            (0, 0),
+            (0.004, 1),
+            (0.39, 1),
+            (0.996, 1),
+            (1.0, 1),
+            (1.5, 1),
+            (1.99, 1),
+            (1.996, 2),
+            (0.29 * 100, 29),
+            (66.996, 67),
+            (0.1 * 3, 1),
+            (-0.004, 0),
+            (-1, 0),
+            (3600, 3600),
+        ],
+    )
+    def test_whole_units(self, value, expected):
+        result = commands.whole_units(value)
+        assert result == expected
+        assert type(result) is int
+
+    @pytest.mark.parametrize(
+        ("value", "error"),
+        [
+            (None, TypeError),
+            (float("nan"), ValueError),
+            (float("inf"), OverflowError),
+        ],
+    )
+    def test_whole_units_invalid(self, value, error):
+        with pytest.raises(error):
+            commands.whole_units(value)
+
+    @pytest.mark.parametrize(
+        ("intensity", "expected"),
+        [
+            (0, "0"),
+            (0.004, "1"),
+            (0.39, "1"),
+            (0.5, "1"),
+            (0.996, "1"),
+            (1.5, "1"),
+            (66.7, "66"),
+            (67.0, "67"),
+            (67.5, "67"),
+            (99.61, "99"),
+            (100, "100"),
+            (100.4, "100"),
+            (-0.5, "0"),
+        ],
+    )
+    def test_fade_dim_intensity(self, intensity, expected):
+        cmd = commands.fade_dim("[01:01:00:02:04]", intensity, 0, 0)
+        assert cmd == f"FADEDIM, {expected}, 00:00:00, 00:00:00, [01:01:00:02:04]"
+
+    @pytest.mark.parametrize(("seconds", "expected"), TIME_FIELD_CASES)
+    def test_fade_dim_fade_time(self, seconds, expected):
+        cmd = commands.fade_dim("[01:01:00:02:04]", 100, seconds, 0)
+        assert cmd == f"FADEDIM, 100, {expected}, 00:00:00, [01:01:00:02:04]"
+
+    @pytest.mark.parametrize(("seconds", "expected"), TIME_FIELD_CASES)
+    def test_fade_dim_delay_time(self, seconds, expected):
+        cmd = commands.fade_dim("[01:01:00:02:04]", 100, 0, seconds)
+        assert cmd == f"FADEDIM, 100, 00:00:00, {expected}, [01:01:00:02:04]"
+
+    @pytest.mark.parametrize(
+        "args",
+        [
+            (None, 0, 0),
+            (100, None, 0),
+            (100, 0, None),
+        ],
+    )
+    def test_fade_dim_none_raises(self, args):
+        with pytest.raises(TypeError):
+            commands.fade_dim("[01:01:00:02:04]", *args)
+
+    @pytest.mark.parametrize(
+        ("intensity", "fade_time", "delay_time"),
+        [
+            (0.39, 0.01, 1.5),
+            (50.196, 1.5, 2.25),
+            (99.61, 2.25, 0.01),
+        ],
+    )
+    def test_fade_dim_output_has_no_decimal_point(
+        self, intensity, fade_time, delay_time
+    ):
+        cmd = commands.fade_dim("[01:01:00:02:04]", intensity, fade_time, delay_time)
+        assert "." not in cmd.split(", [")[0]
+
+    def test_flash_dim(self):
+        cmd = commands.flash_dim("[01:01:00:02:04]", 67.5, 0.5)
+        assert cmd == "FLASHDIM, 67, 00:00:01, [01:01:00:02:04]"
+        cmd = commands.flash_dim("[01:01:00:02:04]", 100)
+        assert cmd == "FLASHDIM, 100, 00:00:02, [01:01:00:02:04]"
+
+    @pytest.mark.parametrize(
+        ("delay_time", "expected"),
+        [
+            (0, "SVSS, [1:6:1], 2"),
+            (-1, "SVSS, [1:6:1], 2"),
+            (0.004, "SVSS, [1:6:1], 2, 00:00:01"),
+            (0.3, "SVSS, [1:6:1], 2, 00:00:01"),
+            (90, "SVSS, [1:6:1], 2, 00:01:30"),
+        ],
+    )
+    def test_sivoia_scene_select_delay(self, delay_time, expected):
+        assert commands.sivoia_scene_select("[1:6:1]", "2", delay_time) == expected
 
     def test_cco_close(self):
         cmd = commands.cco_close("[02:06:03]", 1)
@@ -265,6 +446,26 @@ class TestCommandBuilders:
     def test_cco_pulse(self):
         cmd = commands.cco_pulse("[02:06:03]", 1, 2.5)
         assert cmd == "CCOPULSE, [02:06:03], 1, 5"
+
+    @pytest.mark.parametrize(
+        ("seconds", "steps"),
+        [
+            (0, 1),
+            (0.3, 1),
+            (0.7, 1),
+            (1.0, 2),
+            (2.5, 5),
+            (200, 245),
+        ],
+    )
+    def test_cco_pulse_steps(self, seconds, steps):
+        cmd = commands.cco_pulse("[02:06:03]", 1, seconds)
+        assert cmd == f"CCOPULSE, [02:06:03], 1, {steps}"
+
+    def test_cco_pulse_constants(self):
+        assert commands.CCO_PULSE_STEP_SECONDS == 0.5
+        assert commands.CCO_PULSE_MIN_STEPS == 1
+        assert commands.CCO_PULSE_MAX_STEPS == 245
 
     def test_keypad_commands(self):
         assert commands.keypad_button_press("[01:04:10]", 3) == "KBP, [01:04:10], 3"

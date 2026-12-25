@@ -2,7 +2,11 @@
 
 import asyncio
 import logging
-from typing import Callable
+from collections.abc import Callable
+from datetime import (
+    datetime,
+    time,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -17,10 +21,16 @@ class FakeHomeworksController:
     - CCOOPEN/CCOCLOSE commands with KLS feedback
     """
 
-    def __init__(self, port: int = 0, require_login: bool = False):
+    def __init__(
+        self,
+        port: int = 0,
+        require_login: bool = False,
+        credentials: bytes = b"test, test",
+    ):
         """Initialize the fake controller."""
         self._port = port
         self._require_login = require_login
+        self._credentials = credentials
         self._server: asyncio.Server | None = None
         self._clients: list[asyncio.StreamWriter] = []
         self._running = False
@@ -28,6 +38,16 @@ class FakeHomeworksController:
         # Simulated state
         self._kls_states: dict[str, list[int]] = {}
         self._dimmer_levels: dict[str, int] = {}
+
+        # Simulated processor clock (naive wall time, does not advance)
+        self.clock = datetime(2026, 11, 10, 17, 9, 29)
+        self.dst_active = False
+        # True: STARTDST/ENDDST are accepted (database with manual DST)
+        self.manual_dst = False
+        # True: write a KLS line before each clock reply
+        self.clock_reply_noise = False
+        # True: send no reply to clock commands
+        self.clock_silent = False
 
         # Event hooks for testing
         self._on_command: Callable[[str], None] | None = None
@@ -82,7 +102,7 @@ class FakeHomeworksController:
             writer.close()
             try:
                 await writer.wait_closed()
-            except Exception:
+            except Exception:  # noqa: BLE001, S110 - teardown is best effort
                 pass
 
         self._clients.clear()
@@ -107,7 +127,7 @@ class FakeHomeworksController:
 
                 # Wait for credentials
                 data = await reader.readline()
-                if data.strip() == b"test, test":
+                if data.strip() == self._credentials:
                     writer.write(b"login successful\r\n")
                 else:
                     writer.write(b"login incorrect\r\n")
@@ -129,14 +149,12 @@ class FakeHomeworksController:
                     while b"\r\n" in buffer:
                         command, buffer = buffer.split(b"\r\n", 1)
                         if command:
-                            await self._process_command(
-                                command.decode("utf-8"), writer
-                            )
+                            await self._process_command(command.decode("utf-8"), writer)
 
-                except asyncio.TimeoutError:
+                except TimeoutError:
                     continue
 
-        except Exception as err:
+        except Exception as err:  # noqa: BLE001 - a client error must not stop the server
             _LOGGER.debug("Client error: %s", err)
         finally:
             if writer in self._clients:
@@ -228,6 +246,55 @@ class FakeHomeworksController:
             writer.write(response.encode())
             await writer.drain()
 
+        # Clock commands, with the exact replies seen on hardware
+        elif cmd == "ST" and len(parts) >= 2:
+            self.clock = datetime.combine(
+                self.clock.date(), time.fromisoformat(parts[1].strip())
+            )
+            await self._write_clock_reply(writer, f"Processor Time: {self.clock:%H:%M}")
+
+        elif cmd == "RST2":
+            await self._write_clock_reply(
+                writer, f"Processor Time: {self.clock:%H:%M:%S}"
+            )
+
+        elif cmd == "SD" and len(parts) >= 2:
+            new_date = datetime.strptime(parts[1].strip(), "%m/%d/%Y").date()
+            self.clock = datetime.combine(new_date, self.clock.time())
+            await self._write_clock_reply(writer, self._date_reply())
+
+        elif cmd == "RSD":
+            await self._write_clock_reply(writer, self._date_reply())
+
+        elif cmd == "RDST":
+            await self._write_clock_reply(writer, f"DST = {self.dst_active}")
+
+        elif cmd in ("STARTDST", "ENDDST"):
+            if not self.manual_dst:
+                reply = "Database does not support manual DST configuration"
+            elif cmd == "STARTDST":
+                self.dst_active = True
+                reply = "Daylight Savings Time Started"
+            else:
+                self.dst_active = False
+                reply = "Daylight Savings Time Ended"
+            await self._write_clock_reply(writer, reply)
+
+    def _date_reply(self) -> str:
+        """Return the RSD/SD reply for the simulated clock."""
+        return f"Processor Date: {self.clock:%A %m/%d/%Y}"
+
+    async def _write_clock_reply(
+        self, writer: asyncio.StreamWriter, reply: str
+    ) -> None:
+        """Write a clock reply, honoring the noise and silent options."""
+        if self.clock_silent:
+            return
+        if self.clock_reply_noise:
+            writer.write(f"KLS, [01:01:01], {'0' * 24}\r\n".encode())
+        writer.write(f"{reply}\r\n".encode())
+        await writer.drain()
+
     async def simulate_kls_change(self, address: str) -> None:
         """Simulate a KLS change (broadcast to all clients)."""
         led_states = self._kls_states.get(address, [0] * 24)
@@ -238,7 +305,7 @@ class FakeHomeworksController:
             try:
                 writer.write(message.encode())
                 await writer.drain()
-            except Exception:
+            except Exception:  # noqa: BLE001, S110 - skip clients that already left
                 pass
 
     async def simulate_disconnect(self) -> None:

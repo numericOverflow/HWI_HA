@@ -8,14 +8,16 @@ HA 2026.1 compliant:
 from __future__ import annotations
 
 import asyncio
+import logging
+import re
+import unicodedata
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import timedelta
-import logging
 from typing import Any
 
+import homeassistant.helpers.config_validation as cv
 import voluptuous as vol
-
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import (
     CONF_HOST,
@@ -26,50 +28,59 @@ from homeassistant.const import (
     EVENT_HOMEASSISTANT_STOP,
     Platform,
 )
-from homeassistant.core import Event, HomeAssistant, ServiceCall, callback
-from homeassistant.exceptions import (
-    ConfigEntryAuthFailed,
-    ConfigEntryNotReady,
-    ServiceValidationError,
+from homeassistant.core import (
+    Event,
+    HomeAssistant,
+    ServiceCall,
+    callback,
 )
-import homeassistant.helpers.config_validation as cv
+from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import area_registry as ar
 from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity import Entity
 from homeassistant.helpers.entity_registry import async_get as async_get_entity_registry
+from homeassistant.helpers.service import async_register_admin_service
 from homeassistant.helpers.typing import ConfigType
 from homeassistant.util import slugify
 
 from .client import HomeworksClientConfig
+from .clock_sync import ClockSyncManager
 from .const import (
+    CCO_TYPE_COVER,
+    CCO_TYPE_LOCK,
+    CCO_TYPE_SWITCH,
     CONF_ADDR,
     CONF_AREA,
     CONF_BUTTON_NUMBER,
-    CONF_CCI_DEVICES,
     CONF_CCO_DEVICES,
     CONF_CCOS,
     CONF_CONTROLLER_ID,
     CONF_COVERS,
     CONF_DIMMERS,
     CONF_ENTITY_TYPE,
-    CONF_INPUT_NUMBER,
     CONF_INVERTED,
     CONF_KLS_POLL_INTERVAL,
     CONF_KLS_WINDOW_OFFSET,
     CONF_LOCKS,
+    CONF_RATE,
     CONF_RELAY_NUMBER,
-    CONF_RPM_COVERS,
-    CCO_TYPE_CLIMATE,
-    CCO_TYPE_COVER,
-    CCO_TYPE_LIGHT,
-    CCO_TYPE_LOCK,
-    CCO_TYPE_SWITCH,
+    DEFAULT_FADE_RATE,
     DEFAULT_KLS_POLL_INTERVAL,
     DEFAULT_KLS_WINDOW_OFFSET,
     DOMAIN,
+    LEGACY_DEFAULT_FADE_RATE,
+    MAX_COMMAND_DELAY_MS,
+    SERVICE_SEND_COMMAND,
 )
 from .coordinator import HomeworksCoordinator
-from .models import CCOAddress, CCODevice, CCOEntityType, normalize_address
+from .hwi_protocol.commands import whole_units
+from .models import (
+    CCOAddress,
+    CCODevice,
+    CCOEntityType,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -78,6 +89,7 @@ PLATFORMS: list[Platform] = [
     Platform.BUTTON,
     Platform.CLIMATE,
     Platform.COVER,
+    Platform.EVENT,
     Platform.FAN,
     Platform.LIGHT,
     Platform.LOCK,
@@ -97,12 +109,26 @@ SERVICE_SEND_COMMAND_SCHEMA = vol.Schema(
 )
 
 
-@dataclass
+@dataclass(slots=True)
 class HomeworksData:
     """Container for config entry data."""
 
     coordinator: HomeworksCoordinator
     controller_id: str
+    clock_sync: ClockSyncManager
+
+
+type HomeworksHWIConfigEntry = ConfigEntry[HomeworksData]
+
+
+def controller_device_info(controller_id: str) -> DeviceInfo:
+    """Return the device info of the controller itself."""
+    return DeviceInfo(
+        identifiers={(DOMAIN, f"{controller_id}.controller.v2")},
+        name=f"Homeworks Controller ({controller_id})",
+        manufacturer="Lutron",
+        model="HomeWorks Interactive",
+    )
 
 
 def _normalize_whitespace(text: str) -> str:
@@ -112,9 +138,6 @@ def _normalize_whitespace(text: str) -> str:
     - Replaces multiple consecutive spaces with single space
     - Replaces various unicode whitespace characters with regular space
     """
-    import re
-    import unicodedata
-
     # Normalize unicode (e.g., convert non-breaking spaces to regular spaces)
     text = unicodedata.normalize("NFKC", text)
     # Replace any whitespace character (including \xa0 non-breaking space) with space
@@ -208,10 +231,12 @@ def resolve_area_name(hass: HomeAssistant, area_name: str | None) -> str | None:
 
     # No match found - log warning since user expects all areas to exist
     _LOGGER.warning(
-        "Area '%s' (normalized: '%s') NOT FOUND in registry. "
-        "Available areas: %s. HA will create a new area.",
+        "Area '%s' not found in registry. HA will create a new area.",
         area_name,
-        area_name_clean,
+    )
+    _LOGGER.debug(
+        "Available areas for resolution of '%s': %s",
+        area_name,
         [(a.id, a.name) for a in area_registry.areas.values()],
     )
 
@@ -231,9 +256,10 @@ def async_setup_services(hass: HomeAssistant) -> None:
         """Call the service."""
         await async_send_command(hass, service_call.data)
 
-    hass.services.async_register(
+    async_register_admin_service(
+        hass,
         DOMAIN,
-        "send_command",
+        SERVICE_SEND_COMMAND,
         async_call_service,
         schema=SERVICE_SEND_COMMAND_SCHEMA,
     )
@@ -244,11 +270,15 @@ async def async_send_command(hass: HomeAssistant, data: Mapping[str, Any]) -> No
 
     def get_controller_ids() -> list[str]:
         """Get controller IDs."""
-        return [hw_data.controller_id for hw_data in hass.data[DOMAIN].values()]
+        return [
+            entry.runtime_data.controller_id
+            for entry in hass.config_entries.async_loaded_entries(DOMAIN)
+        ]
 
     def get_homeworks_data(controller_id: str) -> HomeworksData | None:
         """Get homeworks data for controller ID."""
-        for hw_data in hass.data[DOMAIN].values():
+        for entry in hass.config_entries.async_loaded_entries(DOMAIN):
+            hw_data: HomeworksData = entry.runtime_data
             if hw_data.controller_id == controller_id:
                 return hw_data
         return None
@@ -265,7 +295,6 @@ async def async_send_command(hass: HomeAssistant, data: Mapping[str, Any]) -> No
         )
 
     commands = data[CONF_COMMAND]
-    _LOGGER.debug("Send commands: %s", commands)
 
     client = homeworks_data.coordinator.client
     if not client:
@@ -276,11 +305,16 @@ async def async_send_command(hass: HomeAssistant, data: Mapping[str, Any]) -> No
 
     for command in commands:
         if command.lower().startswith("delay"):
-            delay = int(command.partition(" ")[2])
+            try:
+                delay = max(
+                    0, min(int(command.partition(" ")[2]), MAX_COMMAND_DELAY_MS)
+                )
+            except (ValueError, IndexError):
+                _LOGGER.warning("Invalid delay command ignored: %s", command)
+                continue
             _LOGGER.debug("Sleeping for %s ms", delay)
             await asyncio.sleep(delay / 1000)
         else:
-            _LOGGER.debug("Sending command '%s'", command)
             await client.send_command(command)
 
 
@@ -300,19 +334,25 @@ def _cleanup_old_entities(hass: HomeAssistant, entry: ConfigEntry) -> None:
     entity_registry = async_get_entity_registry(hass)
     entities_to_remove = []
 
-    for entity_entry in list(entity_registry.entities.values()):
-        if entity_entry.config_entry_id != entry.entry_id:
-            continue
+    for entity_entry in er.async_entries_for_config_entry(
+        entity_registry, entry.entry_id
+    ):
         if entity_entry.platform != DOMAIN:
             continue
 
-        # Remove ALL entities that don't end with .v2
-        # This ensures we catch everything regardless of unique_id pattern
+        # Only remove entities matching our legacy pattern
         unique_id = entity_entry.unique_id
-        if unique_id and not unique_id.endswith(".v2"):
+        if (
+            unique_id
+            and unique_id.startswith("homeworks.")
+            and not unique_id.endswith(".v2")
+        ):
             entities_to_remove.append(entity_entry.entity_id)
-            _LOGGER.debug("Marking for removal: %s (unique_id: %s)",
-                         entity_entry.entity_id, unique_id)
+            _LOGGER.debug(
+                "Marking for removal: %s (unique_id: %s)",
+                entity_entry.entity_id,
+                unique_id,
+            )
 
     for entity_id in entities_to_remove:
         _LOGGER.info("Removing old entity with legacy unique_id: %s", entity_id)
@@ -320,48 +360,6 @@ def _cleanup_old_entities(hass: HomeAssistant, entry: ConfigEntry) -> None:
 
     if entities_to_remove:
         _LOGGER.info("Cleaned up %d old entities", len(entities_to_remove))
-
-
-def _cleanup_devices_without_areas(hass: HomeAssistant, entry: ConfigEntry) -> None:
-    """Remove devices that don't have areas assigned.
-
-    This ensures that devices will be recreated fresh with the correct
-    suggested_area from the config. This is necessary because HA only
-    applies suggested_area when a device is first created.
-    """
-    device_registry = dr.async_get(hass)
-    devices_to_remove = []
-
-    for device_entry in list(device_registry.devices.values()):
-        # Only process devices for this config entry
-        if entry.entry_id not in device_entry.config_entries:
-            continue
-
-        # Check if it's one of our domain's devices
-        is_our_device = any(
-            identifier[0] == DOMAIN for identifier in device_entry.identifiers
-        )
-        if not is_our_device:
-            continue
-
-        # Remove devices without area assignment
-        if device_entry.area_id is None:
-            devices_to_remove.append(device_entry.id)
-            _LOGGER.debug(
-                "Marking device for removal (no area): %s (identifiers: %s)",
-                device_entry.name,
-                device_entry.identifiers,
-            )
-
-    for device_id in devices_to_remove:
-        _LOGGER.info("Removing device without area: %s", device_id)
-        device_registry.async_remove_device(device_id)
-
-    if devices_to_remove:
-        _LOGGER.info(
-            "Cleaned up %d devices without areas (will be recreated with areas)",
-            len(devices_to_remove),
-        )
 
 
 def _cleanup_orphaned_devices(hass: HomeAssistant, entry: ConfigEntry) -> None:
@@ -373,10 +371,9 @@ def _cleanup_orphaned_devices(hass: HomeAssistant, entry: ConfigEntry) -> None:
     device_registry = dr.async_get(hass)
     entity_registry = async_get_entity_registry(hass)
 
-    for device_entry in list(device_registry.devices.values()):
-        if entry.entry_id not in device_entry.config_entries:
-            continue
-
+    for device_entry in dr.async_entries_for_config_entry(
+        device_registry, entry.entry_id
+    ):
         is_our_device = any(
             identifier[0] == DOMAIN for identifier in device_entry.identifiers
         )
@@ -384,9 +381,10 @@ def _cleanup_orphaned_devices(hass: HomeAssistant, entry: ConfigEntry) -> None:
             continue
 
         # Check if any entities reference this device
-        has_entities = any(
-            entity.device_id == device_entry.id
-            for entity in entity_registry.entities.values()
+        has_entities = bool(
+            er.async_entries_for_device(
+                entity_registry, device_entry.id, include_disabled_entities=True
+            )
         )
         if not has_entities:
             _LOGGER.info(
@@ -397,20 +395,124 @@ def _cleanup_orphaned_devices(hass: HomeAssistant, entry: ConfigEntry) -> None:
             device_registry.async_remove_device(device_entry.id)
 
 
-async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+def _whole_second_fade_rate(rate: float) -> float:
+    """Return a saved dimmer fade rate in whole seconds (entry v3.2).
+
+    The old default LEGACY_DEFAULT_FADE_RATE went out as an instant change,
+    so it becomes DEFAULT_FADE_RATE. Every other rate uses the same rule as
+    the command builder (whole_units).
+    """
+    if rate == LEGACY_DEFAULT_FADE_RATE:
+        return float(DEFAULT_FADE_RATE)
+    return float(whole_units(rate))
+
+
+async def async_migrate_entry(hass: HomeAssistant, config_entry: ConfigEntry) -> bool:
+    """Migrate config entry to current version."""
+    if config_entry.version == 1:
+        _LOGGER.info("Migrating config entry %s from v1 to v2", config_entry.entry_id)
+        new_options = dict(config_entry.options)
+
+        # Convert legacy CCOS → CCO_DEVICES (switches)
+        for cco in new_options.pop(CONF_CCOS, []):
+            device = {
+                CONF_ADDR: cco[CONF_ADDR],
+                CONF_BUTTON_NUMBER: cco.get(CONF_RELAY_NUMBER, 1),
+                CONF_NAME: cco.get(CONF_NAME, ""),
+                CONF_ENTITY_TYPE: CCO_TYPE_SWITCH,
+                CONF_INVERTED: cco.get(CONF_INVERTED, False),
+            }
+            if CONF_AREA in cco:
+                device[CONF_AREA] = cco[CONF_AREA]
+            new_options.setdefault(CONF_CCO_DEVICES, []).append(device)
+
+        # Convert legacy COVERS → CCO_DEVICES
+        for cover in new_options.pop(CONF_COVERS, []):
+            device = {
+                CONF_ADDR: cover[CONF_ADDR],
+                CONF_BUTTON_NUMBER: 1,
+                CONF_NAME: cover.get(CONF_NAME, ""),
+                CONF_ENTITY_TYPE: CCO_TYPE_COVER,
+                CONF_INVERTED: cover.get(CONF_INVERTED, False),
+            }
+            if CONF_AREA in cover:
+                device[CONF_AREA] = cover[CONF_AREA]
+            new_options.setdefault(CONF_CCO_DEVICES, []).append(device)
+
+        # Convert legacy LOCKS → CCO_DEVICES
+        for lock_cfg in new_options.pop(CONF_LOCKS, []):
+            device = {
+                CONF_ADDR: lock_cfg[CONF_ADDR],
+                CONF_BUTTON_NUMBER: lock_cfg.get(CONF_RELAY_NUMBER, 1),
+                CONF_NAME: lock_cfg.get(CONF_NAME, ""),
+                CONF_ENTITY_TYPE: CCO_TYPE_LOCK,
+                CONF_INVERTED: lock_cfg.get(CONF_INVERTED, False),
+            }
+            if CONF_AREA in lock_cfg:
+                device[CONF_AREA] = lock_cfg[CONF_AREA]
+            new_options.setdefault(CONF_CCO_DEVICES, []).append(device)
+
+        hass.config_entries.async_update_entry(
+            config_entry, options=new_options, version=2
+        )
+        _LOGGER.info(
+            "Migration complete: %d CCO devices total",
+            len(new_options.get(CONF_CCO_DEVICES, [])),
+        )
+
+        # Clean up old entities with legacy unique_id format (pre-v2 suffix)
+        _cleanup_old_entities(hass, config_entry)
+
+    if config_entry.version == 2:
+        _LOGGER.warning(
+            "Migrating config entry %s from v2 to v3: "
+            "CCO state polarity corrected. Flipping all 'inverted' flags "
+            "to preserve existing behavior.",
+            config_entry.entry_id,
+        )
+        new_options = dict(config_entry.options)
+        for device in new_options.get(CONF_CCO_DEVICES, []):
+            device[CONF_INVERTED] = not device.get(CONF_INVERTED, False)
+        hass.config_entries.async_update_entry(
+            config_entry, options=new_options, version=3
+        )
+
+    if config_entry.version == 3 and config_entry.minor_version < 2:
+        new_options = dict(config_entry.options)
+        changed = 0
+        if CONF_DIMMERS in new_options:
+            new_dimmers: list[dict[str, Any]] = []
+            for dimmer in new_options[CONF_DIMMERS]:
+                new_dimmer = dict(dimmer)
+                rate = dimmer.get(CONF_RATE)
+                if isinstance(rate, (int, float)):
+                    new_rate = _whole_second_fade_rate(rate)
+                    if new_rate != rate:
+                        new_dimmer[CONF_RATE] = new_rate
+                        changed += 1
+                new_dimmers.append(new_dimmer)
+            new_options[CONF_DIMMERS] = new_dimmers
+        hass.config_entries.async_update_entry(
+            config_entry, options=new_options, minor_version=2
+        )
+        _LOGGER.info(
+            "Migrated config entry %s to v3.2: %d dimmer fade rates "
+            "set to whole seconds",
+            config_entry.entry_id,
+            changed,
+        )
+
+    return True
+
+
+async def async_setup_entry(
+    hass: HomeAssistant, entry: HomeworksHWIConfigEntry
+) -> bool:
     """Set up Homeworks from a config entry.
 
     Credentials are read from entry.data (secrets).
     Devices and settings are read from entry.options (non-secrets).
     """
-    # Clean up old entities with legacy unique_id format
-    _cleanup_old_entities(hass, entry)
-
-    # Clean up devices without areas so they get recreated with correct areas
-    _cleanup_devices_without_areas(hass, entry)
-
-    hass.data.setdefault(DOMAIN, {})
-
     # Read credentials from entry.data
     host = entry.data[CONF_HOST]
     port = entry.data[CONF_PORT]
@@ -433,323 +535,122 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     kls_poll_interval = options.get(CONF_KLS_POLL_INTERVAL, DEFAULT_KLS_POLL_INTERVAL)
     kls_window_offset = options.get(CONF_KLS_WINDOW_OFFSET, DEFAULT_KLS_WINDOW_OFFSET)
 
-    # Create coordinator
+    # Create coordinator (client created but not connected — lazy connect on first poll)
     coordinator = HomeworksCoordinator(
         hass=hass,
         config=client_config,
         controller_id=controller_id,
+        config_entry=entry,
         kls_poll_interval=timedelta(seconds=kls_poll_interval),
         kls_window_offset=kls_window_offset,
     )
 
-    # Register CCO devices from options
-    _register_cco_devices_from_options(coordinator, options)
-
-    # Register dimmers
-    for dimmer in options.get(CONF_DIMMERS, []):
-        coordinator.register_dimmer(dimmer[CONF_ADDR])
-
-    # Connect and start coordinator
-    try:
-        if not await coordinator.async_setup():
-            raise ConfigEntryNotReady("Failed to connect to Homeworks controller")
-    except Exception as err:
-        _LOGGER.error("Failed to setup Homeworks: %s", err)
-        # Check if this is an auth failure
-        if "auth" in str(err).lower() or "credential" in str(err).lower():
-            raise ConfigEntryAuthFailed("Authentication failed") from err
-        raise ConfigEntryNotReady(f"Connection failed: {err}") from err
-
-    # Store data
-    hass.data[DOMAIN][entry.entry_id] = HomeworksData(
+    # Store data in entry.runtime_data (auto-cleaned by HA on unload)
+    entry.runtime_data = HomeworksData(
         coordinator=coordinator,
         controller_id=controller_id,
+        clock_sync=ClockSyncManager(hass, entry, coordinator),
     )
+
+    # First refresh connects, subscribes, and polls initial state.
+    # On any failure, shut down to avoid leaked connections/tasks.
+    try:
+        await coordinator.async_config_entry_first_refresh()
+    except Exception:
+        await coordinator.async_shutdown()
+        raise
 
     # Set up platforms
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    entry.runtime_data.clock_sync.async_start()
 
     # Remove orphaned devices (devices with no entities after reload)
     _cleanup_orphaned_devices(hass, entry)
-
-    # Force-assign areas to devices after platforms are set up
-    # This is more reliable than suggested_area which only works on first creation
-    await _assign_areas_to_devices(hass, entry, controller_id)
 
     # Handle HA stop
     async def cleanup(event: Event) -> None:
         await coordinator.async_shutdown()
 
     entry.async_on_unload(hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, cleanup))
-    entry.async_on_unload(entry.add_update_listener(update_listener))
-
-    # Start the coordinator's regular updates
-    await coordinator.async_config_entry_first_refresh()
 
     return True
 
 
-async def _assign_areas_to_devices(
-    hass: HomeAssistant, entry: ConfigEntry, controller_id: str
-) -> None:
-    """Directly assign areas to devices using device registry.
+def parse_cco_device_config(
+    hass: HomeAssistant,
+    device_config: dict[str, Any],
+    entity_type: CCOEntityType,
+    default_name: str,
+) -> CCODevice:
+    """Parse a CCO device config dict into a CCODevice."""
+    addr_str = device_config[CONF_ADDR]
+    button = device_config.get(
+        CONF_BUTTON_NUMBER, device_config.get(CONF_RELAY_NUMBER, 1)
+    )
+    if "," not in addr_str:
+        full_addr = f"{addr_str},{button}"
+    else:
+        full_addr = addr_str
 
-    This is called after all platforms are set up to ensure devices exist.
-    It's more reliable than suggested_area which only works on first creation.
-    """
-    device_registry = dr.async_get(hass)
-    options = entry.options
+    address = CCOAddress.from_string(full_addr)
 
-    # Build a mapping from device identifier to expected area
-    identifier_to_area: dict[str, str] = {}
-
-    # CCO devices (switches, lights, covers, locks, climate, fans)
-    for device_config in options.get(CONF_CCO_DEVICES, []):
-        try:
-            addr_str = device_config[CONF_ADDR]
-            button = device_config.get(
-                CONF_BUTTON_NUMBER, device_config.get(CONF_RELAY_NUMBER, 1)
-            )
-            entity_type = device_config.get(CONF_ENTITY_TYPE, CCO_TYPE_SWITCH)
-
-            if "," not in addr_str:
-                full_addr = f"{addr_str},{button}"
-            else:
-                full_addr = addr_str
-
-            address = CCOAddress.from_string(full_addr)
-
-            # Map entity type to device identifier prefix
-            type_prefix_map = {
-                CCO_TYPE_SWITCH: "cco",
-                CCO_TYPE_LIGHT: "ccolight",
-                CCO_TYPE_COVER: "cover",
-                CCO_TYPE_LOCK: "lock",
-                CCO_TYPE_CLIMATE: "climate",
-                "fan": "fan",
-            }
-            prefix = type_prefix_map.get(entity_type, "cco")
-
-            # Build the identifier that matches what's used in entity files
-            identifier = f"{controller_id}.{prefix}.{address}.v2"
-
-            area_name = device_config.get(CONF_AREA)
-            if area_name:
-                area_id = resolve_area_name(hass, area_name)
-                if area_id:
-                    identifier_to_area[identifier] = area_id
-
-        except Exception as err:
-            _LOGGER.debug("Error building area mapping for CCO: %s", err)
-
-    # Dimmers
-    for dimmer_config in options.get(CONF_DIMMERS, []):
-        try:
-            addr = normalize_address(dimmer_config[CONF_ADDR])
-            identifier = f"{controller_id}.{addr}.v2"
-
-            area_name = dimmer_config.get(CONF_AREA)
-            if area_name:
-                area_id = resolve_area_name(hass, area_name)
-                if area_id:
-                    identifier_to_area[identifier] = area_id
-
-        except Exception as err:
-            _LOGGER.debug("Error building area mapping for dimmer: %s", err)
-
-    # CCI devices
-    for cci_config in options.get(CONF_CCI_DEVICES, []):
-        try:
-            addr = normalize_address(cci_config[CONF_ADDR])
-            input_num = cci_config.get(CONF_INPUT_NUMBER, 1)
-            identifier = f"{controller_id}.cci.{addr}_{input_num}.v2"
-
-            area_name = cci_config.get(CONF_AREA)
-            if area_name:
-                area_id = resolve_area_name(hass, area_name)
-                if area_id:
-                    identifier_to_area[identifier] = area_id
-
-        except Exception as err:
-            _LOGGER.debug("Error building area mapping for CCI: %s", err)
-
-    # RPM motor covers
-    for rpm_config in options.get(CONF_RPM_COVERS, []):
-        try:
-            addr = normalize_address(rpm_config[CONF_ADDR])
-            identifier = f"{controller_id}.rpm_cover.{addr}.v2"
-
-            area_name = rpm_config.get(CONF_AREA)
-            if area_name:
-                area_id = resolve_area_name(hass, area_name)
-                if area_id:
-                    identifier_to_area[identifier] = area_id
-
-        except Exception as err:
-            _LOGGER.debug("Error building area mapping for RPM cover: %s", err)
-
-    _LOGGER.debug(
-        "Area assignment mapping built: %d devices with areas",
-        len(identifier_to_area),
+    return CCODevice(
+        address=address,
+        name=device_config.get(CONF_NAME, default_name),
+        entity_type=entity_type,
+        inverted=device_config.get(CONF_INVERTED, False),
+        area=resolve_area_name(hass, device_config.get(CONF_AREA)),
     )
 
-    # Now iterate through all devices and assign areas
-    updated_count = 0
-    for device_entry in device_registry.devices.values():
-        # Only process devices for this config entry
-        if entry.entry_id not in device_entry.config_entries:
-            continue
 
-        # Check each identifier
-        for identifier in device_entry.identifiers:
-            if identifier[0] != DOMAIN:
-                continue
+def create_cco_entities_for_type(
+    hass: HomeAssistant,
+    entry: HomeworksHWIConfigEntry,
+    coordinator: HomeworksCoordinator,
+    controller_id: str,
+    target_type: str,
+    entity_type: CCOEntityType,
+    entity_cls: type,
+    default_name: str,
+) -> list[Entity]:
+    """Create CCO entities of a given type from config options.
 
-            device_id_str = identifier[1]
-            expected_area = identifier_to_area.get(device_id_str)
-
-            if expected_area and device_entry.area_id != expected_area:
-                _LOGGER.info(
-                    "Assigning area '%s' to device '%s' (identifier: %s)",
-                    expected_area,
-                    device_entry.name,
-                    device_id_str,
-                )
-                device_registry.async_update_device(
-                    device_entry.id, area_id=expected_area
-                )
-                updated_count += 1
-                break
-
-    if updated_count:
-        _LOGGER.info("Assigned areas to %d devices", updated_count)
-
-
-def _register_cco_devices_from_options(
-    coordinator: HomeworksCoordinator, options: dict[str, Any]
-) -> None:
-    """Register CCO devices from the config entry options.
-
-    Handles both new-style CCO_DEVICES and legacy CCOS/COVERS/LOCKS format.
+    Constructor contract: entity_cls MUST accept keyword arguments
+    (coordinator, controller_id, device). All CCO entity classes follow this.
     """
-    # New-style unified CCO devices
-    for device_config in options.get(CONF_CCO_DEVICES, []):
+    entities: list[Entity] = []
+    for device_config in entry.options.get(CONF_CCO_DEVICES, []):
+        if device_config.get(CONF_ENTITY_TYPE) != target_type:
+            continue
         try:
-            entity_type_str = device_config.get(CONF_ENTITY_TYPE, CCO_TYPE_SWITCH)
-            entity_type = _parse_entity_type(entity_type_str)
-
-            addr_str = device_config[CONF_ADDR]
-            button = device_config.get(
-                CONF_BUTTON_NUMBER, device_config.get(CONF_RELAY_NUMBER, 1)
+            device = parse_cco_device_config(
+                hass, device_config, entity_type, default_name
             )
-
-            if "," not in addr_str:
-                full_addr = f"{addr_str},{button}"
-            else:
-                full_addr = addr_str
-
-            address = CCOAddress.from_string(full_addr)
-
-            device = CCODevice(
-                address=address,
-                name=device_config.get(CONF_NAME, ""),
-                entity_type=entity_type,
-                inverted=device_config.get(CONF_INVERTED, False),
+            entities.append(
+                entity_cls(
+                    coordinator=coordinator,
+                    controller_id=controller_id,
+                    device=device,
+                )
             )
-            coordinator.register_cco_device(device)
-        except Exception as err:
-            _LOGGER.error("Failed to register CCO device: %s - %s", device_config, err)
-
-    # Legacy CCO format (switches)
-    for cco_config in options.get(CONF_CCOS, []):
-        try:
-            addr = normalize_address(cco_config[CONF_ADDR])
-            relay = cco_config.get(CONF_RELAY_NUMBER, 1)
-            parts = addr.strip("[]").split(":")
-
-            address = CCOAddress(
-                processor=int(parts[0]),
-                link=int(parts[1]),
-                address=int(parts[2]),
-                button=relay,
+        except (ValueError, KeyError, TypeError) as err:
+            _LOGGER.error(
+                "Invalid config for %s device '%s': %s",
+                target_type,
+                device_config.get(CONF_NAME, "unknown"),
+                err,
             )
-
-            device = CCODevice(
-                address=address,
-                name=cco_config.get(CONF_NAME, ""),
-                entity_type=CCOEntityType.SWITCH,
-                inverted=cco_config.get(CONF_INVERTED, False),
-            )
-            coordinator.register_cco_device(device)
-        except Exception as err:
-            _LOGGER.error("Failed to register legacy CCO: %s - %s", cco_config, err)
-
-    # Legacy covers
-    for cover_config in options.get(CONF_COVERS, []):
-        try:
-            addr = normalize_address(cover_config[CONF_ADDR])
-            parts = addr.strip("[]").split(":")
-
-            address = CCOAddress(
-                processor=int(parts[0]),
-                link=int(parts[1]),
-                address=int(parts[2]),
-                button=1,
-            )
-
-            device = CCODevice(
-                address=address,
-                name=cover_config.get(CONF_NAME, ""),
-                entity_type=CCOEntityType.COVER,
-                inverted=cover_config.get(CONF_INVERTED, False),
-            )
-            coordinator.register_cco_device(device)
-        except Exception as err:
-            _LOGGER.error("Failed to register legacy cover: %s - %s", cover_config, err)
-
-    # Legacy locks
-    for lock_config in options.get(CONF_LOCKS, []):
-        try:
-            addr = normalize_address(lock_config[CONF_ADDR])
-            relay = lock_config.get(CONF_RELAY_NUMBER, 1)
-            parts = addr.strip("[]").split(":")
-
-            address = CCOAddress(
-                processor=int(parts[0]),
-                link=int(parts[1]),
-                address=int(parts[2]),
-                button=relay,
-            )
-
-            device = CCODevice(
-                address=address,
-                name=lock_config.get(CONF_NAME, ""),
-                entity_type=CCOEntityType.LOCK,
-                inverted=lock_config.get(CONF_INVERTED, False),
-            )
-            coordinator.register_cco_device(device)
-        except Exception as err:
-            _LOGGER.error("Failed to register legacy lock: %s - %s", lock_config, err)
+    return entities
 
 
-def _parse_entity_type(type_str: str) -> CCOEntityType:
-    """Parse entity type string to enum."""
-    type_map = {
-        CCO_TYPE_SWITCH: CCOEntityType.SWITCH,
-        CCO_TYPE_LIGHT: CCOEntityType.LIGHT,
-        CCO_TYPE_COVER: CCOEntityType.COVER,
-        CCO_TYPE_LOCK: CCOEntityType.LOCK,
-    }
-    return type_map.get(type_str.lower(), CCOEntityType.SWITCH)
-
-
-async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+async def async_unload_entry(
+    hass: HomeAssistant, entry: HomeworksHWIConfigEntry
+) -> bool:
     """Unload a config entry."""
     if not await hass.config_entries.async_unload_platforms(entry, PLATFORMS):
         return False
 
-    data: HomeworksData = hass.data[DOMAIN].pop(entry.entry_id)
-    await data.coordinator.async_shutdown()
+    await entry.runtime_data.coordinator.async_shutdown()
 
     return True
 
@@ -757,51 +658,24 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 async def async_remove_config_entry_device(
     hass: HomeAssistant, entry: ConfigEntry, device_entry: dr.DeviceEntry
 ) -> bool:
-    """Allow removal of a device from this config entry.
+    """Allow removal of a device only if it has no active entities.
 
     HA calls this to confirm whether a device can be removed.
-    We allow removal if the device has no active entities (orphaned after
+    We allow removal only if the device has no active entities (orphaned after
     a cover/dimmer/etc was deleted from the options flow).
     """
-    return True
+    entity_registry = async_get_entity_registry(hass)
 
+    has_entities = any(
+        entity.device_id == device_entry.id
+        for entity in er.async_entries_for_config_entry(entity_registry, entry.entry_id)
+    )
 
-async def update_listener(hass: HomeAssistant, entry: ConfigEntry) -> None:
-    """Handle options update."""
-    await hass.config_entries.async_reload(entry.entry_id)
-
-
-def calculate_unique_id(controller_id: str, addr: str, idx: int) -> str:
-    """Calculate entity unique id."""
-    return f"homeworks.{controller_id}.{addr}.{idx}.v2"
-
-
-class HomeworksEntity(Entity):
-    """Base class of a Homeworks device."""
-
-    _attr_has_entity_name = True
-    _attr_should_poll = False
-
-    def __init__(
-        self,
-        coordinator: HomeworksCoordinator,
-        controller_id: str,
-        addr: str,
-        idx: int,
-        name: str | None,
-    ) -> None:
-        """Initialize Homeworks device."""
-        self._addr = addr
-        self._idx = idx
-        self._controller_id = controller_id
-        self._coordinator = coordinator
-        self._attr_name = name
-        self._attr_unique_id = calculate_unique_id(
-            self._controller_id, self._addr, self._idx
+    if has_entities:
+        _LOGGER.debug(
+            "Refusing device removal — device '%s' still has active entities",
+            device_entry.name,
         )
-        self._attr_extra_state_attributes = {"homeworks_address": self._addr}
+        return False
 
-    @property
-    def available(self) -> bool:
-        """Return True if entity is available."""
-        return self._coordinator.connected
+    return True

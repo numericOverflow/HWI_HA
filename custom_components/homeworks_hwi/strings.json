@@ -63,10 +63,12 @@
                     "manage_dimmers": "Manage dimmable lights",
                     "manage_rpm_covers": "Manage motor covers (RPM)",
                     "manage_qed_covers": "Manage QED shades (Sivoia)",
+                    "manage_cci_devices": "Manage CCI inputs (binary sensors)",
                     "manage_keypads": "Manage keypads",
                     "controller_settings": "Controller settings",
+                    "time_sync": "Time Synchronization",
                     "import_csv": "Import devices from CSV",
-                    "review_config": "Review configuration"
+                    "import_xml": "Import devices from XML (Lutron Designer export)"
                 }
             },
             "manage_cco_devices": {
@@ -169,6 +171,53 @@
                     "index": "Shades to remove"
                 }
             },
+            "manage_cci_devices": {
+                "title": "CCI Input Management",
+                "description": "CCI (Contact Closure Input) devices are binary sensors that detect door, window, or occupancy state.",
+                "menu_options": {
+                    "add_cci_device": "Add CCI input",
+                    "select_edit_cci_device": "Edit CCI input",
+                    "remove_cci_device": "Remove CCI input"
+                }
+            },
+            "add_cci_device": {
+                "title": "Add CCI Input",
+                "description": "CCI inputs monitor contact closure state (open/closed).",
+                "data": {
+                    "name": "Input name",
+                    "addr": "CCI address",
+                    "input_number": "Input number",
+                    "device_class": "Device class",
+                    "area": "Area"
+                },
+                "data_description": {
+                    "addr": "Address in format [processor:link:address] (e.g., [01:04:03])",
+                    "input_number": "Input number on the CCI module (1-24)",
+                    "device_class": "Type of sensor (affects icon and state labels)",
+                    "area": "Assign this input to an area in Home Assistant"
+                }
+            },
+            "select_edit_cci_device": {
+                "title": "Select CCI Input to Edit",
+                "data": {
+                    "index": "Input"
+                }
+            },
+            "edit_cci_device": {
+                "title": "Edit CCI Input",
+                "data": {
+                    "name": "Input name",
+                    "device_class": "Device class",
+                    "area": "Area"
+                }
+            },
+            "remove_cci_device": {
+                "title": "Remove CCI Inputs",
+                "description": "Select inputs to remove.",
+                "data": {
+                    "index": "Inputs to remove"
+                }
+            },
             "manage_keypads": {
                 "title": "Keypad Management",
                 "description": "Keypads provide button events and LED status feedback.",
@@ -193,7 +242,7 @@
                     "addr": "Address in format [processor:link:address] (e.g., [02:06:03])",
                     "button_number": "Relay number 1-8 for CCO modules, 1-24 for keypads",
                     "entity_type": "How this device appears in Home Assistant",
-                    "inverted": "Swap on/off semantics (useful for normally-closed relays)",
+                    "inverted": "Swap on/off semantics (useful for normally-closed relays). For covers where relay ON means 'opening', enable this to match physical behavior.",
                     "area": "Assign this device to an area in Home Assistant"
                 }
             },
@@ -327,7 +376,7 @@
             },
             "controller_settings": {
                 "title": "Controller Settings",
-                "description": "Configure protocol-level settings for this controller.",
+                "description": "Configure protocol-level settings for this controller.\n\nTo log all traffic to and from the controller (TX/RX lines) in home-assistant.log: go to the Lutron Homeworks HWI integration page, open the three-dot menu at the top right of the page (not the menu next to the gear on the hub), and select **Enable debug logging**. Select **Disable debug logging** to stop. Requires an admin user.",
                 "data": {
                     "kls_poll_interval": "KLS poll interval",
                     "kls_window_offset": "KLS button window offset"
@@ -335,6 +384,26 @@
                 "data_description": {
                     "kls_poll_interval": "How often to poll KLS state for CCO devices (seconds)",
                     "kls_window_offset": "Starting index of the 8-button window in the 24-digit KLS string (default: 9)"
+                }
+            },
+            "time_sync": {
+                "title": "Time Synchronization",
+                "description": "Keep the controller clock in step with Home Assistant. The sync time is Home Assistant local time in 24-hour format.\n\nLast sync: {last_sync}\nLast offset: {last_offset}",
+                "data": {
+                    "clock_sync_timezone": "Timezone",
+                    "clock_sync_enabled": "Enable scheduled sync",
+                    "clock_sync_frequency": "Frequency",
+                    "clock_sync_weekday": "Weekday",
+                    "clock_sync_time": "Sync time",
+                    "clock_sync_manage_dst": "Home Assistant manages DST"
+                },
+                "data_description": {
+                    "clock_sync_timezone": "Zone the controller clock follows. Auto uses the Home Assistant time zone.",
+                    "clock_sync_enabled": "Sync the controller clock on the schedule below. The sync and query buttons work also when this is off.",
+                    "clock_sync_frequency": "Every week, or only on the first chosen weekday of each month.",
+                    "clock_sync_weekday": "Day of the week the sync runs.",
+                    "clock_sync_time": "Home Assistant local time, 24-hour format (HH:MM:SS).",
+                    "clock_sync_manage_dst": "Send STARTDST/ENDDST when the controller DST state differs from the zone, and sync 5 minutes after each DST change. Only for databases with manual DST."
                 }
             },
             "import_csv": {
@@ -351,21 +420,55 @@
                     "devices": "Devices to import"
                 }
             },
-            "review_config": {
-                "title": "Current Configuration",
-                "description": "Review your current device configuration. Use the other menu options to make changes."
+            "import_xml": {
+                "title": "Import Devices from XML",
+                "description": "Paste the content of a Lutron HomeWorks Designer **Maximum** XML export file.\n\nThis will auto-discover all dimmers, shades, motor covers, CCO relays, keypads, and CCI inputs from the project file.",
+                "data": {
+                    "xml_file": "XML content"
+                }
+            },
+            "xml_area_mapping": {
+                "title": "Map Rooms to Areas",
+                "description": "For each Lutron room, select an existing Home Assistant area or create a new one."
+            },
+            "xml_device_selection": {
+                "title": "Select Devices to Import",
+                "description": "Choose which discovered devices to import. Devices already in your configuration are marked [ALREADY EXISTS].",
+                "data": {
+                    "devices": "Devices to import"
+                }
+            },
+            "xml_classify_cco": {
+                "title": "Classify CCO Relay Devices",
+                "description": "Each CCO relay controls a physical device. Choose what type of entity to create in Home Assistant for each one."
+            },
+            "xml_classify_cci": {
+                "title": "Classify CCI Input Devices",
+                "description": "CCI inputs are contact closure inputs on the processor. Provide a name and device class for each."
+            },
+            "xml_confirm_import": {
+                "title": "Confirm Import",
+                "description": "Ready to import:\n\n\u2022 {lights} lights\n\u2022 {qed_shades} QED shades\n\u2022 {motor_covers} motor covers\n\u2022 {cco_devices} CCO devices\n\u2022 {keypads} keypads ({total_buttons} buttons)\n\u2022 {cci_inputs} CCI inputs\n\nPress Submit to commit changes."
             }
         },
         "error": {
             "invalid_addr": "Invalid address format. Use [processor:link:address] (e.g., [02:06:03])",
             "duplicated_addr": "This address is already configured",
             "duplicate_cco": "This CCO address and button combination already exists",
+            "duplicate_cci": "This CCI address and input number combination already exists",
             "duplicated_number": "This button number is already used on this keypad",
             "invalid_csv": "Invalid CSV format. Check that all required columns are present.",
+            "csv_too_large": "CSV file exceeds maximum size (1MB)",
+            "csv_too_many_rows": "CSV file exceeds maximum row count (5000)",
             "no_devices_in_csv": "No valid devices found in CSV",
+            "no_devices_in_xml": "No importable devices found in the XML file",
+            "invalid_xml": "Invalid XML format. Ensure you are pasting a valid Lutron Designer export.",
+            "not_maximum_export": "This is not a Maximum export. Please export from Lutron Designer using File > Export > Maximum.",
+            "xml_too_large": "XML file exceeds maximum size (25MB)",
             "no_devices": "No devices configured. Add devices first.",
             "no_buttons": "No buttons configured on this keypad. Add buttons first.",
-            "connection_error": "Failed to connect to controller"
+            "connection_error": "Failed to connect to controller",
+            "zone_has_no_dst": "This timezone has no DST changes. Turn off \"Home Assistant manages DST\" or choose another timezone."
         }
     },
     "selector": {
@@ -377,6 +480,23 @@
                 "lock": "Lock (lock/unlock)",
                 "climate": "Climate (heat on/off)",
                 "fan": "Fan (on/off)"
+            }
+        },
+        "clock_sync_frequency": {
+            "options": {
+                "weekly": "Weekly",
+                "monthly_first": "Monthly (first chosen weekday)"
+            }
+        },
+        "clock_sync_weekday": {
+            "options": {
+                "mon": "Monday",
+                "tue": "Tuesday",
+                "wed": "Wednesday",
+                "thu": "Thursday",
+                "fri": "Friday",
+                "sat": "Saturday",
+                "sun": "Sunday"
             }
         }
     },
@@ -402,18 +522,54 @@
         },
         "not_connected": {
             "message": "Controller is not connected"
+        },
+        "clock_reply_timeout": {
+            "message": "The controller did not answer {command}."
+        },
+        "clock_read_failed": {
+            "message": "The controller clock could not be read."
+        },
+        "clock_repeated_fall_back_hour": {
+            "message": "Clock sync is not possible during the repeated fall-back hour. Try again after 02:00."
         }
     },
     "entity": {
+        "button": {
+            "sync_controller_clock": {
+                "name": "Sync controller clock"
+            },
+            "query_controller_clock": {
+                "name": "Query controller clock"
+            }
+        },
         "sensor": {
-            "connection_status": {
+            "last_clock_sync": {
+                "name": "Last clock sync",
+                "state": {
+                    "never_synced": "Never synced",
+                    "syncing": "Syncing",
+                    "success": "Success",
+                    "failed": "Failed",
+                    "skipped": "Skipped"
+                }
+            },
+            "processor_clock_offset": {
+                "name": "Processor clock offset"
+            },
+            "connection": {
                 "name": "Connection status"
             },
-            "last_message": {
-                "name": "Last message"
+            "last_kls_time": {
+                "name": "Last KLS update"
             },
             "reconnect_count": {
                 "name": "Reconnect count"
+            },
+            "poll_failure_count": {
+                "name": "Poll failures"
+            },
+            "parse_error_count": {
+                "name": "Parse errors"
             }
         },
         "binary_sensor": {

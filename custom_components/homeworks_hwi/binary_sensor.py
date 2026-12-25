@@ -12,19 +12,19 @@ CCI devices emulate keypads. When the physical key is:
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 
 from homeassistant.components.binary_sensor import (
     BinarySensorDeviceClass,
     BinarySensorEntity,
 )
-from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_NAME
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from . import HomeworksData, resolve_area_name
+from . import HomeworksHWIConfigEntry, resolve_area_name
 from .const import (
     CONF_ADDR,
     CONF_AREA,
@@ -43,6 +43,8 @@ from .coordinator import HomeworksCoordinator
 from .models import normalize_address
 
 _LOGGER = logging.getLogger(__name__)
+
+PARALLEL_UPDATES = 0
 
 # Map string device classes to HA device classes for CCI
 DEVICE_CLASS_MAP = {
@@ -66,10 +68,12 @@ DEVICE_CLASS_MAP = {
 
 
 async def async_setup_entry(
-    hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback
+    hass: HomeAssistant,
+    entry: HomeworksHWIConfigEntry,
+    async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Set up Homeworks binary sensors."""
-    data: HomeworksData = hass.data[DOMAIN][entry.entry_id]
+    data = entry.runtime_data
     coordinator = data.coordinator
     controller_id = entry.options[CONF_CONTROLLER_ID]
     entities: list[BinarySensorEntity] = []
@@ -78,9 +82,10 @@ async def async_setup_entry(
     for keypad in entry.options.get(CONF_KEYPADS, []):
         keypad_addr = normalize_address(keypad[CONF_ADDR])
         keypad_name = keypad.get(CONF_NAME, "Keypad")
+        keypad_area = resolve_area_name(hass, keypad.get(CONF_AREA))
 
         # Register keypad address for KLS polling
-        coordinator._kls_poll_addresses.add(keypad_addr)
+        coordinator.register_kls_poll_address(keypad_addr)
 
         for button in keypad.get(CONF_BUTTONS, []):
             if not button.get(CONF_LED, False):
@@ -93,6 +98,7 @@ async def async_setup_entry(
                 keypad_name=keypad_name,
                 button_name=button.get(CONF_NAME, "Button"),
                 led_number=button[CONF_NUMBER],
+                area=keypad_area,
             )
             entities.append(entity)
 
@@ -124,8 +130,12 @@ async def async_setup_entry(
             )
             entities.append(entity)
 
-        except Exception as err:
-            _LOGGER.error("Failed to create CCI binary sensor for %s: %s", device_config, err)
+        except (ValueError, KeyError, TypeError) as err:
+            _LOGGER.error(
+                "Invalid config for CCI binary sensor '%s': %s",
+                device_config.get(CONF_NAME, "unknown"),
+                err,
+            )
 
     if entities:
         _LOGGER.debug("Adding %d binary sensor entities", len(entities))
@@ -149,6 +159,7 @@ class HomeworksLEDBinarySensor(
         keypad_name: str,
         button_name: str,
         led_number: int,
+        area: str | None = None,
     ) -> None:
         """Initialize the binary sensor."""
         super().__init__(coordinator)
@@ -160,12 +171,15 @@ class HomeworksLEDBinarySensor(
             f"homeworks.{controller_id}.led.{keypad_addr}.{led_number}.v2"
         )
         self._attr_name = button_name
-        self._attr_device_info = DeviceInfo(
+        device_info = DeviceInfo(
             identifiers={(DOMAIN, f"{controller_id}.{keypad_addr}.v2")},
             name=keypad_name,
             manufacturer="Lutron",
             model="HomeWorks Keypad",
         )
+        if area:
+            device_info["suggested_area"] = area
+        self._attr_device_info = device_info
         self._attr_extra_state_attributes = {
             "homeworks_address": keypad_addr,
             "led_number": led_number,
@@ -175,11 +189,13 @@ class HomeworksLEDBinarySensor(
     def is_on(self) -> bool | None:
         """Return True if the LED is on.
 
-        LED states: 0=Off, 1=On, 2=Flash1, 3=Flash2
-        We treat Flash as On.
+        LED states (L232/kls_mon.htm): 0=Off, 1=On, 2=Flash1, 3=Flash2.
+        Flash counts as on. Returns None until the first KLS message for
+        this keypad arrives, so the entity reads "unknown" rather than
+        falsely reporting every LED off.
         """
         led_states = self.coordinator.get_keypad_led_states(self._keypad_addr)
-        if not led_states or self._led_number > len(led_states):
+        if led_states is None or self._led_number > len(led_states):
             return None
 
         # LED number is 1-indexed
@@ -197,6 +213,13 @@ class HomeworksLEDBinarySensor(
 
         # Request initial state
         await self.coordinator.async_request_keypad_led_states(self._keypad_addr)
+
+    async def async_will_remove_from_hass(self) -> None:
+        """Clean up when removed from hass."""
+        # Do NOT unregister the shared KLS poll address here.
+        # Other LED sensors on the same keypad still need it.
+        # The address is cleaned up when the entire keypad is removed.
+        await super().async_will_remove_from_hass()
 
 
 class HomeworksCCIBinarySensor(
@@ -224,15 +247,20 @@ class HomeworksCCIBinarySensor(
         self._input_number = input_number
         self._controller_id = controller_id
         self._sensor_name = name
-        self._unregister_callback: callable[[], None] | None = None
+        self._unregister_callback: Callable[[], None] | None = None
 
         # Set up entity attributes
-        self._entity_name = name
+        self._attr_has_entity_name = True
+        self._attr_name = None
         addr_clean = self._address.replace(":", "_").strip("[]")
-        self._attr_unique_id = f"homeworks.{controller_id}.cci.{addr_clean}_{input_number}.v2"
+        self._attr_unique_id = (
+            f"homeworks.{controller_id}.cci.{addr_clean}_{input_number}.v2"
+        )
         self._attr_device_class = device_class
         device_info = DeviceInfo(
-            identifiers={(DOMAIN, f"{controller_id}.cci.{self._address}_{input_number}.v2")},
+            identifiers={
+                (DOMAIN, f"{controller_id}.cci.{self._address}_{input_number}.v2")
+            },
             name=name,
             manufacturer="Lutron",
             model="HomeWorks CCI Input",
@@ -244,11 +272,6 @@ class HomeworksCCIBinarySensor(
             "homeworks_address": self._address,
             "input_number": input_number,
         }
-
-    @property
-    def name(self) -> str:
-        """Return the name of the entity."""
-        return self._entity_name
 
     @property
     def is_on(self) -> bool:
@@ -285,12 +308,12 @@ class HomeworksCCIBinarySensor(
 
     async def async_will_remove_from_hass(self) -> None:
         """Unregister when removed from hass."""
-        await super().async_will_remove_from_hass()
-
         if self._unregister_callback:
             self._unregister_callback()
 
         self.coordinator.unregister_cci_device(self._address, self._input_number)
+
+        await super().async_will_remove_from_hass()
 
 
 # Keep old class name for backwards compatibility

@@ -3,17 +3,18 @@
 These tests run WITHOUT Home Assistant dependencies.
 """
 
+from datetime import datetime
+
 import pytest
-from datetime import datetime, timedelta
 
 # Direct import from models.py (no HA deps)
-from models import (
+from custom_components.homeworks_hwi.models import (
+    CCO_BUTTON_WINDOW_OFFSET,
     CCOAddress,
     CCODevice,
     CCOEntityType,
-    KLSState,
     ControllerHealth,
-    CCO_BUTTON_WINDOW_OFFSET,
+    KLSState,
     normalize_address,
     parse_kls_address,
 )
@@ -94,7 +95,7 @@ class TestCCODevice:
             name="Test",
             entity_type=CCOEntityType.SWITCH,
         )
-        assert device.interpret_state(1) is True
+        assert device.interpret_state(2) is True
 
     def test_interpret_state_off(self):
         device = CCODevice(
@@ -102,15 +103,16 @@ class TestCCODevice:
             name="Test",
             entity_type=CCOEntityType.SWITCH,
         )
-        assert device.interpret_state(2) is False
+        assert device.interpret_state(1) is False
 
     def test_interpret_state_zero(self):
+        """Relay-window digit 0 has no documented meaning -> unknown, not OFF."""
         device = CCODevice(
             address=CCOAddress(2, 6, 3, 6),
             name="Test",
             entity_type=CCOEntityType.SWITCH,
         )
-        assert device.interpret_state(0) is False
+        assert device.interpret_state(0) is None
 
     def test_interpret_state_inverted(self):
         device = CCODevice(
@@ -119,9 +121,9 @@ class TestCCODevice:
             entity_type=CCOEntityType.SWITCH,
             inverted=True,
         )
-        # Inverted: digit 1 = OFF, digit 2 = ON
-        assert device.interpret_state(1) is False
-        assert device.interpret_state(2) is True
+        # Inverted: digit 2 (normally ON) = OFF, digit 1 (normally OFF) = ON
+        assert device.interpret_state(2) is False
+        assert device.interpret_state(1) is True
 
     def test_unique_id(self):
         device = CCODevice(
@@ -139,24 +141,32 @@ class TestKLSState:
         assert CCO_BUTTON_WINDOW_OFFSET == 9
 
     def test_get_cco_state_sample_1(self):
-        """Button 6 should be OFF in sample 1."""
+        """Button 6 should be ON in sample 1 (digit 2 = relay closed)."""
         led_states = [int(c) for c in "000000000222112110000000"]
         kls = KLSState(address="[02:06:03]", led_states=led_states)
-        assert kls.get_cco_state(6) is False
+        assert kls.get_cco_state(6) is True
 
     def test_get_cco_state_sample_2(self):
-        """Button 6 should be ON in sample 2."""
+        """Button 6 should be OFF in sample 2 (digit 1 = relay open)."""
         led_states = [int(c) for c in "000000000222111110000000"]
         kls = KLSState(address="[02:06:03]", led_states=led_states)
-        assert kls.get_cco_state(6) is True
+        assert kls.get_cco_state(6) is False
 
     def test_all_buttons_sample_1(self):
         """Test all 8 buttons with sample 1."""
         led_states = [int(c) for c in "000000000222112110000000"]
         kls = KLSState(address="[02:06:03]", led_states=led_states)
 
-        expected = {1: False, 2: False, 3: False, 4: True,
-                    5: True, 6: False, 7: True, 8: True}
+        expected = {
+            1: True,
+            2: True,
+            3: True,
+            4: False,
+            5: False,
+            6: True,
+            7: False,
+            8: False,
+        }
 
         for button, expected_state in expected.items():
             assert kls.get_cco_state(button) == expected_state
@@ -171,11 +181,12 @@ class TestKLSState:
         assert kls.get_button_state(3) == 3
 
     def test_button_out_of_range(self):
+        """Out-of-range relay numbers are unknown, not OFF."""
         led_states = [1] * 24
         kls = KLSState(address="[02:06:03]", led_states=led_states)
 
-        assert kls.get_cco_state(0) is False
-        assert kls.get_cco_state(9) is False
+        assert kls.get_cco_state(0) is None
+        assert kls.get_cco_state(9) is None
 
     def test_timestamp(self):
         kls = KLSState(address="[02:06:03]", led_states=[0] * 24)

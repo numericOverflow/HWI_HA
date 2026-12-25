@@ -10,41 +10,51 @@ from homeassistant.components.light import (
     ColorMode,
     LightEntity,
 )
-from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_NAME
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
+from homeassistant.util.color import brightness_to_value
 
-from . import HomeworksData, resolve_area_name
+from . import (
+    HomeworksHWIConfigEntry,
+    create_cco_entities_for_type,
+    resolve_area_name,
+)
 from .const import (
+    CCO_TYPE_LIGHT,
     CONF_ADDR,
     CONF_AREA,
-    CONF_BUTTON_NUMBER,
-    CONF_CCO_DEVICES,
     CONF_CONTROLLER_ID,
     CONF_DIMMERS,
-    CONF_ENTITY_TYPE,
-    CONF_INVERTED,
     CONF_RATE,
-    CONF_RELAY_NUMBER,
-    CCO_TYPE_LIGHT,
     DEFAULT_FADE_RATE,
     DEFAULT_LIGHT_NAME,
+    DIMMER_BRIGHTNESS_SCALE,
     DOMAIN,
 )
 from .coordinator import HomeworksCoordinator
-from .models import CCOAddress, CCODevice, CCOEntityType, normalize_address
+from .models import (
+    CCODevice,
+    CCOEntityType,
+    normalize_address,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
+# Serialization handled by client-layer asyncio.Lock (50ms inter-command delay).
+# 0 = unlimited HA-level parallelism — entities queue at the client lock.
+PARALLEL_UPDATES = 0
+
 
 async def async_setup_entry(
-    hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback
+    hass: HomeAssistant,
+    entry: HomeworksHWIConfigEntry,
+    async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Set up Homeworks lights."""
-    data: HomeworksData = hass.data[DOMAIN][entry.entry_id]
+    data = entry.runtime_data
     coordinator = data.coordinator
     controller_id = entry.options[CONF_CONTROLLER_ID]
     entities: list[LightEntity] = []
@@ -62,41 +72,17 @@ async def async_setup_entry(
         entities.append(entity)
 
     # CCO-based on/off lights
-    for device_config in entry.options.get(CONF_CCO_DEVICES, []):
-        if device_config.get(CONF_ENTITY_TYPE) != CCO_TYPE_LIGHT:
-            continue
-
-        try:
-            addr_str = device_config[CONF_ADDR]
-            # Check CONF_BUTTON_NUMBER (new) then CONF_RELAY_NUMBER (legacy)
-            button = device_config.get(
-                CONF_BUTTON_NUMBER, device_config.get(CONF_RELAY_NUMBER, 1)
-            )
-
-            if "," not in addr_str:
-                full_addr = f"{addr_str},{button}"
-            else:
-                full_addr = addr_str
-
-            address = CCOAddress.from_string(full_addr)
-
-            device = CCODevice(
-                address=address,
-                name=device_config.get(CONF_NAME, DEFAULT_LIGHT_NAME),
-                entity_type=CCOEntityType.LIGHT,
-                inverted=device_config.get(CONF_INVERTED, False),
-                area=resolve_area_name(hass, device_config.get(CONF_AREA)),
-            )
-
-            entity = HomeworksCCOLight(
-                coordinator=coordinator,
-                controller_id=controller_id,
-                device=device,
-            )
-            entities.append(entity)
-
-        except Exception as err:
-            _LOGGER.error("Failed to create CCO light for %s: %s", device_config, err)
+    cco_lights = create_cco_entities_for_type(
+        hass,
+        entry,
+        coordinator,
+        controller_id,
+        CCO_TYPE_LIGHT,
+        CCOEntityType.LIGHT,
+        HomeworksCCOLight,
+        DEFAULT_LIGHT_NAME,
+    )
+    entities.extend(cco_lights)
 
     if entities:
         _LOGGER.debug("Adding %d light entities", len(entities))
@@ -110,7 +96,7 @@ class HomeworksDimmableLight(CoordinatorEntity[HomeworksCoordinator], LightEntit
     """
 
     _attr_color_mode = ColorMode.BRIGHTNESS
-    _attr_supported_color_modes = {ColorMode.BRIGHTNESS}
+    _attr_supported_color_modes = {ColorMode.BRIGHTNESS}  # noqa: RUF012 - HA _attr_ pattern
 
     def __init__(
         self,
@@ -129,7 +115,8 @@ class HomeworksDimmableLight(CoordinatorEntity[HomeworksCoordinator], LightEntit
         self._level = 0
         self._prev_level = 0
 
-        self._entity_name = name
+        self._attr_has_entity_name = True
+        self._attr_name = None
         self._attr_unique_id = f"homeworks.{controller_id}.light.{self._addr}.v2"
         device_info = DeviceInfo(
             identifiers={(DOMAIN, f"{controller_id}.{self._addr}.v2")},
@@ -141,11 +128,6 @@ class HomeworksDimmableLight(CoordinatorEntity[HomeworksCoordinator], LightEntit
             device_info["suggested_area"] = area
         self._attr_device_info = device_info
         self._attr_extra_state_attributes = {"homeworks_address": self._addr}
-
-    @property
-    def name(self) -> str:
-        """Return the name of the entity."""
-        return self._entity_name
 
     @property
     def brightness(self) -> int:
@@ -171,7 +153,9 @@ class HomeworksDimmableLight(CoordinatorEntity[HomeworksCoordinator], LightEntit
     async def async_turn_on(self, **kwargs: Any) -> None:
         """Turn on the light."""
         if ATTR_BRIGHTNESS in kwargs:
-            new_level = int((kwargs[ATTR_BRIGHTNESS] * 100.0) / 255.0)
+            new_level = brightness_to_value(
+                DIMMER_BRIGHTNESS_SCALE, kwargs[ATTR_BRIGHTNESS]
+            )
         elif self._prev_level == 0:
             new_level = 100
         else:
@@ -195,6 +179,11 @@ class HomeworksDimmableLight(CoordinatorEntity[HomeworksCoordinator], LightEntit
         # Request initial state
         await self.coordinator.async_request_dimmer_level(self._addr)
 
+    async def async_will_remove_from_hass(self) -> None:
+        """Unregister dimmer when removed from hass."""
+        self.coordinator.unregister_dimmer(self._addr)
+        await super().async_will_remove_from_hass()
+
 
 class HomeworksCCOLight(CoordinatorEntity[HomeworksCoordinator], LightEntity):
     """Homeworks CCO-based On/Off Light.
@@ -203,7 +192,7 @@ class HomeworksCCOLight(CoordinatorEntity[HomeworksCoordinator], LightEntity):
     """
 
     _attr_color_mode = ColorMode.ONOFF
-    _attr_supported_color_modes = {ColorMode.ONOFF}
+    _attr_supported_color_modes = {ColorMode.ONOFF}  # noqa: RUF012 - HA _attr_ pattern
 
     def __init__(
         self,
@@ -216,8 +205,11 @@ class HomeworksCCOLight(CoordinatorEntity[HomeworksCoordinator], LightEntity):
         self._device = device
         self._controller_id = controller_id
 
-        self._entity_name = device.name
-        self._attr_unique_id = f"homeworks.{controller_id}.ccolight.{device.unique_id}.v2"
+        self._attr_has_entity_name = True
+        self._attr_name = None
+        self._attr_unique_id = (
+            f"homeworks.{controller_id}.ccolight.{device.unique_id}.v2"
+        )
         device_info = DeviceInfo(
             identifiers={(DOMAIN, f"{controller_id}.ccolight.{device.address}.v2")},
             name=device.name,
@@ -233,14 +225,22 @@ class HomeworksCCOLight(CoordinatorEntity[HomeworksCoordinator], LightEntity):
         }
 
     @property
-    def name(self) -> str:
-        """Return the name of the entity."""
-        return self._entity_name
+    def is_on(self) -> bool | None:
+        """Return True if the light is on, or None if not yet known.
+
+        None (shown as "unknown") means the processor has not yet reported
+        this relay's position. A CCO relay latches, so there is no safe
+        state to assume in the meantime.
+        """
+        return self.coordinator.get_cco_state(self._device.address)
 
     @property
-    def is_on(self) -> bool:
-        """Return True if the light is on."""
-        return self.coordinator.get_cco_state(self._device.address)
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """Return CCO address and relay feedback details."""
+        return {
+            **self._attr_extra_state_attributes,
+            **self.coordinator.get_cco_diagnostics(self._device.address),
+        }
 
     @callback
     def _handle_coordinator_update(self) -> None:
@@ -250,31 +250,23 @@ class HomeworksCCOLight(CoordinatorEntity[HomeworksCoordinator], LightEntity):
     async def async_turn_on(self, **kwargs: Any) -> None:
         """Turn on the light (close the CCO relay)."""
         _LOGGER.debug("Turning on CCO light: %s", self._device.address)
-
-        if self._device.inverted:
-            await self.coordinator.async_cco_open(self._device.address)
-        else:
-            await self.coordinator.async_cco_close(self._device.address)
-        # Optimistic state update is handled by coordinator
+        await self.coordinator.async_cco_turn_on(self._device)
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         """Turn off the light (open the CCO relay)."""
         _LOGGER.debug("Turning off CCO light: %s", self._device.address)
-
-        if self._device.inverted:
-            await self.coordinator.async_cco_close(self._device.address)
-        else:
-            await self.coordinator.async_cco_open(self._device.address)
-        # Optimistic state update is handled by coordinator
+        await self.coordinator.async_cco_turn_off(self._device)
 
     async def async_added_to_hass(self) -> None:
         """Register with coordinator when added to hass."""
         await super().async_added_to_hass()
 
-        # Ensure device is registered
+        # Ensure device is registered. The coordinator pre-registers module
+        # addresses from config and sweeps them on the first refresh, so no
+        # per-entity RKLS is needed — one request per module, not per relay.
         self.coordinator.register_cco_device(self._device)
 
-        # Request initial state
-        await self.coordinator.async_request_keypad_led_states(
-            self._device.address.to_kls_address()
-        )
+    async def async_will_remove_from_hass(self) -> None:
+        """Unregister CCO device when removed from hass."""
+        self.coordinator.unregister_cco_device(self._device.address)
+        await super().async_will_remove_from_hass()

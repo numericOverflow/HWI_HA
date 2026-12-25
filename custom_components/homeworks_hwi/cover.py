@@ -11,7 +11,6 @@ from homeassistant.components.cover import (
     CoverEntity,
     CoverEntityFeature,
 )
-from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_NAME
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.device_registry import DeviceInfo
@@ -19,109 +18,61 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from . import HomeworksData, resolve_area_name
+from . import (
+    HomeworksHWIConfigEntry,
+    create_cco_entities_for_type,
+    resolve_area_name,
+)
 from .const import (
+    CCO_TYPE_COVER,
     CONF_ADDR,
     CONF_AREA,
-    CONF_BUTTON_NUMBER,
-    CONF_CCO_DEVICES,
     CONF_CONTROLLER_ID,
-    CONF_COVERS,
-    CONF_ENTITY_TYPE,
-    CONF_INVERTED,
     CONF_QED_COVERS,
-    CONF_RELAY_NUMBER,
     CONF_RPM_COVERS,
-    CCO_TYPE_COVER,
     DEFAULT_COVER_NAME,
     DEFAULT_QED_COVER_NAME,
     DEFAULT_RPM_COVER_NAME,
     DOMAIN,
+    RPM_MOTOR_DOWN,
+    RPM_MOTOR_STOP,
+    RPM_MOTOR_UP,
 )
 from .coordinator import HomeworksCoordinator
-from .models import CCOAddress, CCODevice, CCOEntityType, normalize_address
+from .models import (
+    CCODevice,
+    CCOEntityType,
+    normalize_address,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
+PARALLEL_UPDATES = 0
+
 
 async def async_setup_entry(
-    hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback
+    hass: HomeAssistant,
+    entry: HomeworksHWIConfigEntry,
+    async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Set up Homeworks covers."""
-    data: HomeworksData = hass.data[DOMAIN][entry.entry_id]
+    data = entry.runtime_data
     coordinator = data.coordinator
     controller_id = entry.options[CONF_CONTROLLER_ID]
     entities: list[HomeworksCCOCover | HomeworksRPMCover | HomeworksQEDCover] = []
 
     # New-style CCO devices with type=cover
-    for device_config in entry.options.get(CONF_CCO_DEVICES, []):
-        if device_config.get(CONF_ENTITY_TYPE) != CCO_TYPE_COVER:
-            continue
-
-        try:
-            addr_str = device_config[CONF_ADDR]
-            # Check CONF_BUTTON_NUMBER (new) then CONF_RELAY_NUMBER (legacy)
-            button = device_config.get(
-                CONF_BUTTON_NUMBER, device_config.get(CONF_RELAY_NUMBER, 1)
-            )
-
-            if "," not in addr_str:
-                full_addr = f"{addr_str},{button}"
-            else:
-                full_addr = addr_str
-
-            address = CCOAddress.from_string(full_addr)
-
-            device = CCODevice(
-                address=address,
-                name=device_config.get(CONF_NAME, DEFAULT_COVER_NAME),
-                entity_type=CCOEntityType.COVER,
-                inverted=device_config.get(CONF_INVERTED, False),
-                area=resolve_area_name(hass, device_config.get(CONF_AREA)),
-            )
-
-            entity = HomeworksCCOCover(
-                coordinator=coordinator,
-                controller_id=controller_id,
-                device=device,
-            )
-            entities.append(entity)
-
-        except Exception as err:
-            _LOGGER.error("Failed to create cover for %s: %s", device_config, err)
-
-    # Legacy covers format
-    for cover_config in entry.options.get(CONF_COVERS, []):
-        try:
-            addr = normalize_address(cover_config[CONF_ADDR])
-            parts = addr.strip("[]").split(":")
-
-            # For legacy covers, we need two buttons: one for open, one for close
-            # Button 1 typically controls the cover
-            address = CCOAddress(
-                processor=int(parts[0]),
-                link=int(parts[1]),
-                address=int(parts[2]),
-                button=1,  # Default button for cover control
-            )
-
-            device = CCODevice(
-                address=address,
-                name=cover_config.get(CONF_NAME, DEFAULT_COVER_NAME),
-                entity_type=CCOEntityType.COVER,
-                inverted=cover_config.get(CONF_INVERTED, False),
-                area=resolve_area_name(hass, cover_config.get(CONF_AREA)),
-            )
-
-            entity = HomeworksCCOCover(
-                coordinator=coordinator,
-                controller_id=controller_id,
-                device=device,
-            )
-            entities.append(entity)
-
-        except Exception as err:
-            _LOGGER.error("Failed to create legacy cover for %s: %s", cover_config, err)
+    cco_covers = create_cco_entities_for_type(
+        hass,
+        entry,
+        coordinator,
+        controller_id,
+        CCO_TYPE_COVER,
+        CCOEntityType.COVER,
+        HomeworksCCOCover,
+        DEFAULT_COVER_NAME,
+    )
+    entities.extend(cco_covers)
 
     # RPM motor covers
     for rpm_cover_config in entry.options.get(CONF_RPM_COVERS, []):
@@ -135,8 +86,12 @@ async def async_setup_entry(
                 area=resolve_area_name(hass, rpm_cover_config.get(CONF_AREA)),
             )
             entities.append(entity)
-        except Exception as err:
-            _LOGGER.error("Failed to create RPM cover for %s: %s", rpm_cover_config, err)
+        except (ValueError, KeyError, TypeError) as err:
+            _LOGGER.error(
+                "Invalid config for RPM cover '%s': %s",
+                rpm_cover_config.get(CONF_NAME, "unknown"),
+                err,
+            )
 
     # QED Sivoia shades (position-trackable)
     for qed_cover_config in entry.options.get(CONF_QED_COVERS, []):
@@ -150,8 +105,12 @@ async def async_setup_entry(
                 area=resolve_area_name(hass, qed_cover_config.get(CONF_AREA)),
             )
             entities.append(entity)
-        except Exception as err:
-            _LOGGER.error("Failed to create QED cover for %s: %s", qed_cover_config, err)
+        except (ValueError, KeyError, TypeError) as err:
+            _LOGGER.error(
+                "Invalid config for QED cover '%s': %s",
+                qed_cover_config.get(CONF_NAME, "unknown"),
+                err,
+            )
 
     if entities:
         _LOGGER.debug("Adding %d cover entities", len(entities))
@@ -168,9 +127,7 @@ class HomeworksCCOCover(CoordinatorEntity[HomeworksCoordinator], CoverEntity):
     """
 
     _attr_device_class = CoverDeviceClass.SHADE
-    _attr_supported_features = (
-        CoverEntityFeature.OPEN | CoverEntityFeature.CLOSE | CoverEntityFeature.STOP
-    )
+    _attr_supported_features = CoverEntityFeature.OPEN | CoverEntityFeature.CLOSE
 
     def __init__(
         self,
@@ -185,7 +142,8 @@ class HomeworksCCOCover(CoordinatorEntity[HomeworksCoordinator], CoverEntity):
         self._is_opening = False
         self._is_closing = False
 
-        self._entity_name = device.name
+        self._attr_has_entity_name = True
+        self._attr_name = None
         self._attr_unique_id = f"homeworks.{controller_id}.cover.{device.unique_id}.v2"
         device_info = DeviceInfo(
             identifiers={(DOMAIN, f"{controller_id}.cover.{device.address}.v2")},
@@ -201,22 +159,25 @@ class HomeworksCCOCover(CoordinatorEntity[HomeworksCoordinator], CoverEntity):
         }
 
     @property
-    def name(self) -> str:
-        """Return the name of the entity."""
-        return self._entity_name
-
-    @property
     def is_closed(self) -> bool | None:
         """Return True if the cover is closed.
 
         For CCO-based covers, we derive this from the KLS state.
         When the CCO state is ON (relay closed), the cover is closed.
+        Inversion is already handled by the coordinator's state engine.
+        None (shown as "unknown") means the processor has not yet reported
+        this relay's position. A CCO relay latches, so there is no safe
+        state to assume in the meantime.
         """
-        is_on = self.coordinator.get_cco_state(self._device.address)
+        return self.coordinator.get_cco_state(self._device.address)
 
-        if self._device.inverted:
-            return not is_on
-        return is_on
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """Return CCO address and relay feedback details."""
+        return {
+            **self._attr_extra_state_attributes,
+            **self.coordinator.get_cco_diagnostics(self._device.address),
+        }
 
     @property
     def is_opening(self) -> bool:
@@ -242,13 +203,8 @@ class HomeworksCCOCover(CoordinatorEntity[HomeworksCoordinator], CoverEntity):
         self._is_opening = True
         self._is_closing = False
         self.async_write_ha_state()
-
-        # Open = CCO relay open (off state)
-        if self._device.inverted:
-            await self.coordinator.async_cco_close(self._device.address)
-        else:
-            await self.coordinator.async_cco_open(self._device.address)
-        # Optimistic state update is handled by coordinator
+        # Open = logical OFF state
+        await self.coordinator.async_cco_turn_off(self._device)
 
     async def async_close_cover(self, **kwargs: Any) -> None:
         """Close the cover."""
@@ -256,48 +212,31 @@ class HomeworksCCOCover(CoordinatorEntity[HomeworksCoordinator], CoverEntity):
         self._is_closing = True
         self._is_opening = False
         self.async_write_ha_state()
-
-        # Close = CCO relay closed (on state)
-        if self._device.inverted:
-            await self.coordinator.async_cco_open(self._device.address)
-        else:
-            await self.coordinator.async_cco_close(self._device.address)
-        # Optimistic state update is handled by coordinator
-
-    async def async_stop_cover(self, **kwargs: Any) -> None:
-        """Stop the cover.
-
-        For CCO covers, there may not be a direct stop command.
-        This implementation clears movement flags only.
-        """
-        _LOGGER.debug("Stopping cover: %s", self._device.address)
-        self._is_opening = False
-        self._is_closing = False
-        self.async_write_ha_state()
+        # Close = logical ON state
+        await self.coordinator.async_cco_turn_on(self._device)
 
     async def async_added_to_hass(self) -> None:
         """Register with coordinator when added to hass."""
         await super().async_added_to_hass()
 
-        # Ensure device is registered
+        # Ensure device is registered. The coordinator pre-registers module
+        # addresses from config and sweeps them on the first refresh, so no
+        # per-entity RKLS is needed — one request per module, not per relay.
         self.coordinator.register_cco_device(self._device)
 
-        # Request initial state
-        await self.coordinator.async_request_keypad_led_states(
-            self._device.address.to_kls_address()
-        )
+    async def async_will_remove_from_hass(self) -> None:
+        """Unregister CCO device when removed from hass."""
+        self.coordinator.unregister_cco_device(self._device.address)
+        await super().async_will_remove_from_hass()
 
-
-# RPM motor command values (from FADEDIM)
-RPM_MOTOR_UP = 16
-RPM_MOTOR_DOWN = 35
-RPM_MOTOR_STOP = 0
 
 # Attribute key for storing last known position
 ATTR_LAST_KNOWN_POSITION = "last_known_position"
 
 
-class HomeworksRPMCover(CoordinatorEntity[HomeworksCoordinator], CoverEntity, RestoreEntity):
+class HomeworksRPMCover(
+    CoordinatorEntity[HomeworksCoordinator], CoverEntity, RestoreEntity
+):
     """Homeworks RPM motor-based Cover.
 
     For HW-RPM-4M-230 and similar motor modules.
@@ -334,7 +273,8 @@ class HomeworksRPMCover(CoordinatorEntity[HomeworksCoordinator], CoverEntity, Re
         # Last known position: True=closed, False=open, None=unknown
         self._last_known_closed: bool | None = None
 
-        self._entity_name = name
+        self._attr_has_entity_name = True
+        self._attr_name = None
         self._attr_unique_id = f"homeworks.{controller_id}.rpm_cover.{address}.v2"
         device_info = DeviceInfo(
             identifiers={(DOMAIN, f"{controller_id}.rpm_cover.{address}.v2")},
@@ -345,11 +285,6 @@ class HomeworksRPMCover(CoordinatorEntity[HomeworksCoordinator], CoverEntity, Re
         if area:
             device_info["suggested_area"] = area
         self._attr_device_info = device_info
-
-    @property
-    def name(self) -> str:
-        """Return the name of the entity."""
-        return self._entity_name
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
@@ -365,8 +300,10 @@ class HomeworksRPMCover(CoordinatorEntity[HomeworksCoordinator], CoverEntity, Re
             "motor_level": level,
             "motor_state": level_name,
             ATTR_LAST_KNOWN_POSITION: (
-                "closed" if self._last_known_closed is True
-                else "open" if self._last_known_closed is False
+                "closed"
+                if self._last_known_closed is True
+                else "open"
+                if self._last_known_closed is False
                 else "unknown"
             ),
         }
@@ -446,16 +383,21 @@ class HomeworksRPMCover(CoordinatorEntity[HomeworksCoordinator], CoverEntity, Re
         if (last_state := await self.async_get_last_state()) is not None:
             if last_state.attributes.get(ATTR_LAST_KNOWN_POSITION) == "closed":
                 self._last_known_closed = True
-                _LOGGER.debug("Restored %s last position: closed", self._entity_name)
+                _LOGGER.debug("Restored %s last position: closed", self._address)
             elif last_state.attributes.get(ATTR_LAST_KNOWN_POSITION) == "open":
                 self._last_known_closed = False
-                _LOGGER.debug("Restored %s last position: open", self._entity_name)
+                _LOGGER.debug("Restored %s last position: open", self._address)
 
         # Register as a dimmer to receive DL (dimmer level) updates
         self.coordinator.register_dimmer(self._address)
 
         # Request initial state from controller
         await self.coordinator.async_request_dimmer_level(self._address)
+
+    async def async_will_remove_from_hass(self) -> None:
+        """Unregister dimmer address when removed from hass."""
+        self.coordinator.unregister_dimmer(self._address)
+        await super().async_will_remove_from_hass()
 
 
 class HomeworksQEDCover(CoordinatorEntity[HomeworksCoordinator], CoverEntity):
@@ -488,8 +430,10 @@ class HomeworksQEDCover(CoordinatorEntity[HomeworksCoordinator], CoverEntity):
         self._controller_id = controller_id
         self._is_opening = False
         self._is_closing = False
+        self._received_initial_state = False
 
-        self._entity_name = name
+        self._attr_has_entity_name = True
+        self._attr_name = None
         self._attr_unique_id = f"homeworks.{controller_id}.qed_cover.{address}.v2"
         device_info = DeviceInfo(
             identifiers={(DOMAIN, f"{controller_id}.qed_cover.{address}.v2")},
@@ -500,11 +444,6 @@ class HomeworksQEDCover(CoordinatorEntity[HomeworksCoordinator], CoverEntity):
         if area:
             device_info["suggested_area"] = area
         self._attr_device_info = device_info
-
-    @property
-    def name(self) -> str:
-        """Return the name of the entity."""
-        return self._entity_name
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
@@ -519,8 +458,10 @@ class HomeworksQEDCover(CoordinatorEntity[HomeworksCoordinator], CoverEntity):
         return self.coordinator.get_dimmer_level(self._address)
 
     @property
-    def is_closed(self) -> bool:
+    def is_closed(self) -> bool | None:
         """Return True if the cover is closed."""
+        if not self._received_initial_state:
+            return None
         return self.coordinator.get_dimmer_level(self._address) < 1
 
     @property
@@ -539,6 +480,7 @@ class HomeworksQEDCover(CoordinatorEntity[HomeworksCoordinator], CoverEntity):
 
         Clears optimistic movement flags when a real DL update arrives.
         """
+        self._received_initial_state = True
         self._is_opening = False
         self._is_closing = False
         self.async_write_ha_state()
@@ -574,6 +516,7 @@ class HomeworksQEDCover(CoordinatorEntity[HomeworksCoordinator], CoverEntity):
         """Stop the cover mid-travel."""
         self._is_opening = False
         self._is_closing = False
+        self.async_write_ha_state()
         await self.coordinator.async_stop_dim(self._address)
         # Request updated position after stop
         await self.coordinator.async_request_dimmer_level(self._address)
@@ -587,3 +530,8 @@ class HomeworksQEDCover(CoordinatorEntity[HomeworksCoordinator], CoverEntity):
 
         # Request initial state from controller
         await self.coordinator.async_request_dimmer_level(self._address)
+
+    async def async_will_remove_from_hass(self) -> None:
+        """Unregister dimmer address when removed from hass."""
+        self.coordinator.unregister_dimmer(self._address)
+        await super().async_will_remove_from_hass()
