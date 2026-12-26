@@ -317,13 +317,15 @@ class ClockSyncManager:
 
     @callback
     def _handle_time(self, now: datetime) -> None:
-        """Run the daily check and sync on a scheduled day."""
+        """Sync on a scheduled day, otherwise query the clock offset."""
         if is_scheduled_day(
             dt_util.as_local(now).date(),
             self._settings.frequency,
             self._settings.weekday,
         ):
             self._start_background(CLOCK_SYNC_TRIGGER_SCHEDULED)
+            return
+        self._start_query_background()
 
     @callback
     def _handle_dst_job(self, now: datetime) -> None:
@@ -345,6 +347,21 @@ class ClockSyncManager:
             self.async_sync(trigger=trigger),
             name=f"homeworks_{self._coordinator.controller_id}_clock_sync",
         )
+
+    def _start_query_background(self) -> None:
+        """Start an automatic clock query as an entry-scoped background task."""
+        self._entry.async_create_background_task(
+            self._hass,
+            self._async_scheduled_query(),
+            name=f"homeworks_{self._coordinator.controller_id}_clock_query",
+        )
+
+    async def _async_scheduled_query(self) -> None:
+        """Query the clock offset without failing the scheduled task."""
+        try:
+            await self.async_query()
+        except HomeAssistantError as err:
+            _LOGGER.debug("Scheduled controller clock query failed: %s", err)
 
     def _connected_client(self) -> HomeworksClient | None:
         """Return the client if the controller is connected."""

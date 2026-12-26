@@ -569,6 +569,27 @@ class TestSyncStatus:
             getattr(manager, start)(NOW)
         async_sync.assert_called_once_with(trigger=trigger)
 
+    def test_non_scheduled_day_queries_offset(self):
+        """A non-scheduled day starts a query without starting a sync."""
+        manager, _, _ = _make_manager()
+        with (
+            patch.object(manager, "_start_background") as start_sync,
+            patch.object(manager, "_start_query_background") as start_query,
+            patch.object(clock_sync, "is_scheduled_day", return_value=False),
+        ):
+            manager._handle_time(NOW)
+        start_sync.assert_not_called()
+        start_query.assert_called_once_with()
+
+    async def test_scheduled_query_swallows_homeassistant_error(self):
+        """An automatic query does not fail its background task on an HA error."""
+        manager, _, _ = _make_manager()
+        manager.async_query = AsyncMock(
+            side_effect=HomeAssistantError("Controller not connected")
+        )
+        await manager._async_scheduled_query()
+        manager.async_query.assert_awaited_once_with()
+
     def test_trigger_reconnect(self):
         """The pending run after a reconnect uses the reconnect trigger."""
         manager, _, _ = _make_manager()
