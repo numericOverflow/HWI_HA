@@ -531,6 +531,9 @@
         },
         "clock_repeated_fall_back_hour": {
             "message": "Clock sync is not possible during the repeated fall-back hour. Try again after 02:00."
+        },
+        "clock_still_off": {
+            "message": "The controller clock is still off by {offset} s after the sync."
         }
     },
     "entity": {

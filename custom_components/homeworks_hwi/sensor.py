@@ -155,7 +155,7 @@ class HomeworksClockOffsetSensor(HomeworksClockSensor):
 
     @property
     def native_value(self) -> float | None:
-        """Return the pre-sync drift on sync, or the measured offset on query."""
+        """Return the latest measured offset from a sync or query."""
         return self._manager.last_offset
 
     async def _async_restore(self) -> None:

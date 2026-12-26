@@ -318,12 +318,29 @@ class TestManagerSync:
         assert exc_info.value.translation_key == "clock_repeated_fall_back_hour"
         client.set_clock.assert_not_awaited()
 
-    async def test_large_post_offset_retries_once(self, frozen_now):
-        """A post offset of 3 s retries the set once."""
+    async def test_large_post_offset_retries_once_then_fails(self, frozen_now):
+        """A post offset that stays at 3 s retries once and fails."""
         manager, client, _ = _make_manager()
         client.read_clock.side_effect = [_reading(-492), _reading(3), _reading(3)]
-        await manager.async_sync(trigger=BUTTON)
+        with pytest.raises(HomeAssistantError) as exc_info:
+            await manager.async_sync(trigger=BUTTON)
+        assert exc_info.value.translation_key == "clock_still_off"
         assert client.set_clock.await_count == 2
+        assert manager.status == CLOCK_SYNC_STATUS_FAILED
+        assert manager.last_offset == 3
+        assert manager.offset_before == -492
+        assert manager.offset_after == 3
+        assert manager.synced_at is None
+
+    async def test_retry_that_corrects_clock_succeeds(self, frozen_now):
+        """A retry that corrects the clock ends as success."""
+        manager, client, _ = _make_manager()
+        client.read_clock.side_effect = [_reading(-492), _reading(3), _reading(0)]
+        await manager.async_sync(trigger=SCHEDULED)
+        assert client.set_clock.await_count == 2
+        assert manager.status == CLOCK_SYNC_STATUS_SUCCESS
+        assert manager.last_offset == 0
+        assert manager.offset_after == 0
 
     async def test_small_post_offset_does_not_retry(self, frozen_now):
         """A post offset of 1 s does not retry."""
@@ -382,11 +399,14 @@ class TestManagerSync:
         assert exc_info.value.translation_key == "clock_reply_timeout"
         assert exc_info.value.translation_placeholders == {"command": "RST2"}
 
-    async def test_stores_pre_sync_offset(self, frozen_now):
-        """last_offset is the pre-sync drift."""
+    async def test_offset_shows_pre_then_post_sync(self, frozen_now):
+        """The offset sensor sees the pre-sync and post-sync measurements."""
         manager, _, _ = _make_manager()
+        seen_offsets = []
+        manager.async_add_listener(lambda: seen_offsets.append(manager.last_offset))
         await manager.async_sync(trigger=BUTTON)
-        assert manager.last_offset == -492
+        assert seen_offsets == [None, -492, 0, 0]
+        assert manager.last_offset == 0
         assert manager.synced_at == NOW
 
 
@@ -439,6 +459,8 @@ class TestSyncStatus:
         await manager.async_sync(trigger=BUTTON)
         assert seen_at_first_command[0] == CLOCK_SYNC_STATUS_SYNCING
         assert listener_states == [
+            CLOCK_SYNC_STATUS_SYNCING,
+            CLOCK_SYNC_STATUS_SYNCING,
             CLOCK_SYNC_STATUS_SYNCING,
             CLOCK_SYNC_STATUS_SUCCESS,
         ]
@@ -833,6 +855,7 @@ def test_new_translation_keys_in_both_files():
             "clock_reply_timeout",
             "clock_read_failed",
             "clock_repeated_fall_back_hour",
+            "clock_still_off",
             "not_connected",
         } <= data["exceptions"].keys()
         assert {"last_clock_sync", "processor_clock_offset"} <= data["entity"][
