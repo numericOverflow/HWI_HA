@@ -317,13 +317,15 @@ class ClockSyncManager:
 
     @callback
     def _handle_time(self, now: datetime) -> None:
-        """Run the daily check and sync on a scheduled day."""
+        """Sync on a scheduled day, otherwise query the clock offset."""
         if is_scheduled_day(
             dt_util.as_local(now).date(),
             self._settings.frequency,
             self._settings.weekday,
         ):
             self._start_background(CLOCK_SYNC_TRIGGER_SCHEDULED)
+            return
+        self._start_query_background()
 
     @callback
     def _handle_dst_job(self, now: datetime) -> None:
@@ -345,6 +347,21 @@ class ClockSyncManager:
             self.async_sync(trigger=trigger),
             name=f"homeworks_{self._coordinator.controller_id}_clock_sync",
         )
+
+    def _start_query_background(self) -> None:
+        """Start an automatic clock query as an entry-scoped background task."""
+        self._entry.async_create_background_task(
+            self._hass,
+            self._async_scheduled_query(),
+            name=f"homeworks_{self._coordinator.controller_id}_clock_query",
+        )
+
+    async def _async_scheduled_query(self) -> None:
+        """Query the clock offset without failing the scheduled task."""
+        try:
+            await self.async_query()
+        except HomeAssistantError as err:
+            _LOGGER.debug("Scheduled controller clock query failed: %s", err)
 
     def _connected_client(self) -> HomeworksClient | None:
         """Return the client if the controller is connected."""
@@ -406,29 +423,38 @@ class ClockSyncManager:
                 include_dst=False, timeout=CLOCK_REPLY_TIMEOUT_S
             )
             pre_offset = offset_seconds(before, tz)
+            self._publish_offset(pre_offset)
             if self._settings.manage_dst and not self._manual_dst_rejected:
                 await self._async_align_dst(client, bool(target.dst()))
             after, post_offset = await self._async_set_and_read(client, tz)
+            self._publish_offset(post_offset)
             for _retry in range(CLOCK_SYNC_MAX_RETRIES):
                 if abs(post_offset) <= CLOCK_SYNC_RETRY_THRESHOLD_S:
                     break
                 after, post_offset = await self._async_set_and_read(client, tz)
+                self._publish_offset(post_offset)
         except HomeworksException as err:
             self._finish_attempt(CLOCK_SYNC_STATUS_FAILED, _clock_error_text(err))
             self._handle_clock_error(err, raise_errors)
             return
 
-        if abs(post_offset) > CLOCK_SYNC_RETRY_THRESHOLD_S:
-            _LOGGER.warning(
-                "Controller clock still off by %+.1f s after sync", post_offset
-            )
         if after.dst != bool(dt_util.utcnow().astimezone(tz).dst()):
             _LOGGER.warning("Controller DST state differs from %s", tz)
 
-        self.last_offset = round(pre_offset)
-        self._finish_attempt(
-            CLOCK_SYNC_STATUS_SUCCESS, offsets=(round(pre_offset), round(post_offset))
-        )
+        offsets = (round(pre_offset), round(post_offset))
+        if abs(post_offset) > CLOCK_SYNC_RETRY_THRESHOLD_S:
+            error = f"Controller clock still off by {post_offset:+.1f} s after sync"
+            self._finish_attempt(CLOCK_SYNC_STATUS_FAILED, error, offsets=offsets)
+            _LOGGER.warning("%s", error)
+            if raise_errors:
+                raise HomeAssistantError(
+                    translation_domain=DOMAIN,
+                    translation_key="clock_still_off",
+                    translation_placeholders={"offset": f"{post_offset:+.1f}"},
+                )
+            return
+
+        self._finish_attempt(CLOCK_SYNC_STATUS_SUCCESS, offsets=offsets)
         _LOGGER.info(
             "Controller clock synced: offset %+.1f s before, %+.1f s after",
             pre_offset,
@@ -451,12 +477,19 @@ class ClockSyncManager:
         *,
         offsets: tuple[int, int] | None = None,
     ) -> None:
-        """Record the result of the attempt. Offsets change only on success."""
+        """Record the result of the attempt and any measured offsets."""
         self.status = status
         self.last_error = error
         if offsets is not None:
-            self.synced_at = dt_util.utcnow()
             self.offset_before, self.offset_after = offsets
+        if status == CLOCK_SYNC_STATUS_SUCCESS:
+            self.synced_at = dt_util.utcnow()
+        self._notify_listeners()
+
+    @callback
+    def _publish_offset(self, offset: float) -> None:
+        """Store and publish one measured controller clock offset."""
+        self.last_offset = round(offset)
         self._notify_listeners()
 
     @property
